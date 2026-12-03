@@ -1,3 +1,12 @@
+> [!IMPORTANT]
+> **This repository is a [*nanolized*](https://nanolize.github.io/nanolize-project-page/) rewrite of [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp/tree/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d)** (`115deee8`).
+> **−94.8% source tokens** excl. verbatim files (`8,820,651 → 462,473`; `−28.7%` across rewritten `src/` `648,656 → 462,473`) · **x86 CPU & CUDA core kept** · **104 / 104 frozen behavior checks pass** · **9 / 9 performance criteria pass** (`0.96×`–`1.82×` CPU speed)
+>
+> 👉 **Read [`README_NANO.md`](README_NANO.md)** for full nanolization metrics, verification evidence, benchmarks, differences from upstream, and known gaps, or view the **[interactive verification demo](https://nanolize.github.io/nanolize-project-page/results/llama-cpp/)**.
+> The original upstream README is preserved below.
+
+---
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
@@ -36,9 +45,9 @@ irm https://llama.app/install.ps1 | iex
 ```
 
 - Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
+- Run with Docker - see our [Docker documentation](https://github.com/ggml-org/llama.cpp/blob/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d/docs/docker.md)
 - Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+- Build from source by cloning this repository - check out [our build guide](https://github.com/ggml-org/llama.cpp/blob/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d/docs/build.md)
 
 Once installed:
 
@@ -67,24 +76,24 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
 
 #### Tools
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
+- [cli](https://github.com/ggml-org/llama.cpp/blob/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d/tools/cli/README.md)
+- [completion](https://github.com/ggml-org/llama.cpp/blob/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d/tools/completion/README.md)
+- [server](https://github.com/ggml-org/llama.cpp/blob/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d/tools/server/README.md)
+- [Text-to-speech (TTS) models](https://github.com/ggml-org/llama.cpp/blob/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d/docs/multimodal/tts.md)
+- [GBNF grammars](https://github.com/ggml-org/llama.cpp/blob/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d/grammars/README.md)
 
 #### Development
 
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
+- [How to build](https://github.com/ggml-org/llama.cpp/blob/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d/docs/build.md)
+- [Running on Docker](https://github.com/ggml-org/llama.cpp/blob/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d/docs/docker.md)
+- [Build on Android](https://github.com/ggml-org/llama.cpp/blob/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d/docs/android.md)
+- [Multi-GPU usage](https://github.com/ggml-org/llama.cpp/blob/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d/docs/multi-gpu.md)
+- [Performance troubleshooting](https://github.com/ggml-org/llama.cpp/blob/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d/docs/development/token_generation_performance_tips.md)
 - [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
+- [XCFramework](https://github.com/ggml-org/llama.cpp/blob/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d/docs/xcframework.md)
+- [Completions](https://github.com/ggml-org/llama.cpp/blob/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d/docs/completions.md)
+- [Models](https://github.com/ggml-org/llama.cpp/blob/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d/docs/models.md)
+- [Release process](https://github.com/ggml-org/llama.cpp/blob/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d/docs/release.md)
 
 ## Contributing
 
@@ -92,7 +101,7 @@ llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
 - Collaborators will be invited based on contributions
 - Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
 - Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
+- Read the [CONTRIBUTING.md](https://github.com/ggml-org/llama.cpp/blob/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d/CONTRIBUTING.md) for more information
 
 ## Acknowledgements
 

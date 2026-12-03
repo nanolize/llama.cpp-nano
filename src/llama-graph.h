@@ -5,13 +5,16 @@
 #include "llama-hparams.h"
 #include "llama-adapter.h"
 
+#include "ggml-cpp.h"
+
 #include <cstdint>
 #include <cstdlib>
-#include <vector>
-#include <memory>
-#include <set>
 #include <functional>
 #include <map>
+#include <memory>
+#include <set>
+#include <utility>
+#include <vector>
 
 struct ggml_cgraph;
 struct ggml_context;
@@ -22,12 +25,10 @@ struct llama_layer;
 struct llama_model;
 struct llama_prec_policy;
 struct llama_hadamard;
-
-class llama_moe_cache;
 struct llama_weight_scales;
-
 struct llama_memory_context_i;
 
+class llama_moe_cache;
 class llama_kv_cache_context;
 class llama_kv_cache_dsa_context;
 class llama_kv_cache_dsa_iswa_context;
@@ -39,7 +40,6 @@ class llama_memory_recurrent_context;
 class llama_memory_hybrid_context;
 class llama_memory_hybrid_iswa_context;
 
-// certain models (typically multi-modal) can produce different types of graphs
 enum llm_graph_type {
     LLM_GRAPH_TYPE_DEFAULT,
     LLM_GRAPH_TYPE_ENCODER,
@@ -57,7 +57,7 @@ enum llm_fused_op {
 };
 
 enum llm_ffn_op_type : int {
-    LLM_FFN_NONE = 0,           // sentinel: unset; archs must assign before use
+    LLM_FFN_NONE = 0, // unset
     LLM_FFN_SILU,
     LLM_FFN_GELU,
     LLM_FFN_GELU_ERF,
@@ -68,12 +68,12 @@ enum llm_ffn_op_type : int {
     LLM_FFN_GEGLU_ERF,
     LLM_FFN_REGLU,
     LLM_FFN_SWIGLU_OAI_MOE,
-    LLM_FFN_SITU,           // kimi-k3
+    LLM_FFN_SITU,
 };
 
 enum llm_ffn_gate_type {
     LLM_FFN_SEQ,
-    LLM_FFN_PAR, // ffn_gate is parallel to ffn_up
+    LLM_FFN_PAR, // the gate reads the same input as up
 };
 
 enum llm_norm_type {
@@ -82,50 +82,42 @@ enum llm_norm_type {
     LLM_NORM_GROUP,
 };
 
-// TODO: tmp - need something better to pass the data from the encoder to the decoder
+// encoder output handed to the decoder, copied to host memory
 struct llama_cross {
-    // the output embeddings from the encoder as a ggml tensor
-    // TODO: this needs more work to be correct, for now copy the embeddings data to host memory
-    //       ref: https://github.com/ggml-org/llama.cpp/pull/11213#discussion_r1969892524
-    //ggml_tensor * t_embd = nullptr;
-
     int64_t n_embd = 0;
     int64_t n_enc  = 0;
 
-    // embeddings data copied to host memory (tmp)
     std::vector<float> v_embd;
 
-    // needed to construct the cross-attention mask in the decoder
+    // sequences of each encoder output, for the cross-attention mask
     std::vector<std::set<llama_seq_id>> seq_ids_enc;
 };
 
 struct llm_graph_params;
 
 //
-// llm_graph_input
+// graph inputs
 //
 
 class llm_graph_input_i {
 public:
     llm_graph_input_i() {
-        const char * LLAMA_GRAPH_INPUT_DEBUG = getenv("LLAMA_GRAPH_INPUT_DEBUG");
-        debug = LLAMA_GRAPH_INPUT_DEBUG ? atoi(LLAMA_GRAPH_INPUT_DEBUG) : 0;
+        const char * env = getenv("LLAMA_GRAPH_INPUT_DEBUG");
+        debug = env ? atoi(env) : 0;
     }
 
     virtual ~llm_graph_input_i() = default;
 
     virtual void set_input(const llama_ubatch * ubatch) = 0;
 
-    // return true if the resulting input tensors using the provided graph parameters would be
-    //   the same as the previous input tensors that we have currently stored in the object
+    // true if a graph built with params would get the input tensors this object already holds;
+    // the default refuses, so an input without a check prevents the reuse of its graph
     virtual bool can_reuse(const llm_graph_params & params) {
-        // returning false here by default will prevent from reusing the graph if the check
-        //   for the input type has not been implemented yet
         GGML_UNUSED(params);
         return false;
     }
+
 protected:
-    // env: LLAMA_GRAPH_INPUT_DEBUG
     int debug = 0;
 };
 
@@ -134,52 +126,44 @@ using llm_graph_input_ptr = std::unique_ptr<llm_graph_input_i>;
 class llm_graph_input_embd : public llm_graph_input_i {
 public:
     llm_graph_input_embd(int64_t n_embd) : n_embd(n_embd) {}
-    virtual ~llm_graph_input_embd() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
-
     bool can_reuse(const llm_graph_params & params) override;
 
     ggml_tensor * tokens       = nullptr; // I32 [n_batch]
     ggml_tensor * embd         = nullptr; // F32 [n_embd, n_batch]
-    ggml_tensor * mixed_tokens = nullptr; // I32 [n_tok_rows], mixed path: ids of the token rows
-    ggml_tensor * mixed_slots  = nullptr; // I64 [n_tok_rows], mixed path: batch index of the token rows
-    ggml_tensor * mixed_embd   = nullptr; // F32 [n_embd, n_batch], mixed path: embd rows, token rows are overwritten
-    ggml_tensor * scale_rows   = nullptr; // F32 [1, n_batch], per-row scale: scale_tok for token rows, 1 for embd rows
-    ggml_tensor * embd_rows    = nullptr; // I32 [n_batch], embd row path: rows of ctx_other's layer input device buffer
+    ggml_tensor * mixed_tokens = nullptr; // I32 [n_tok_rows] ids of the token rows of a mixed ubatch
+    ggml_tensor * mixed_slots  = nullptr; // I64 [n_tok_rows] batch index of those rows
+    ggml_tensor * mixed_embd   = nullptr; // F32 [n_embd, n_batch] embd rows of a mixed ubatch
+    ggml_tensor * scale_rows   = nullptr; // F32 [1, n_batch] scale_tok for token rows, 1 for embd rows
+    ggml_tensor * embd_rows    = nullptr; // I32 [n_batch] rows of ctx_other's layer input device buffer
 
     float scale_tok = 1.0f;
 
     const int64_t n_embd = 0;
 };
 
-// similar to llm_graph_input_embd but with an additional hidden state input, fed from ubatch.embd_state
+// llm_graph_input_embd with a hidden state input, fed from ubatch.embd_state
 class llm_graph_input_embd_h : public llm_graph_input_i {
 public:
     llm_graph_input_embd_h(int64_t n_embd, int64_t n_embd_state) : n_embd(n_embd), n_embd_state(n_embd_state) {}
-    virtual ~llm_graph_input_embd_h() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
-
     bool can_reuse(const llm_graph_params & params) override;
 
     ggml_tensor * tokens = nullptr; // I32 [n_batch]
     ggml_tensor * embd   = nullptr; // F32 [n_embd, n_batch]
-    ggml_tensor * h      = nullptr; // F32 [n_embd_state, n_batch], the host input or the rows gathered with h_rows
-    ggml_tensor * h_rows = nullptr; // I32 [n_batch], rows of the h_nextn device buffer of ctx_state_src, nullptr on the host path
+    ggml_tensor * h      = nullptr; // F32 [n_embd_state, n_batch]
+    ggml_tensor * h_rows = nullptr; // I32 [n_batch] rows of ctx_state_src's h_nextn device buffer, nullptr on the host path
 
     const int64_t n_embd       = 0;
     const int64_t n_embd_state = 0;
 };
 
-// original batch index of each ubatch token, used as set_rows destination rows
+// original batch index of each ubatch token
 class llm_graph_input_batch_idxs : public llm_graph_input_i {
 public:
-    llm_graph_input_batch_idxs() = default;
-    virtual ~llm_graph_input_batch_idxs() = default;
-
     void set_input(const llama_ubatch * ubatch) override;
-
     bool can_reuse(const llm_graph_params & params) override;
 
     ggml_tensor * idxs = nullptr; // I64 [n_batch]
@@ -189,30 +173,26 @@ class llm_graph_input_pos : public llm_graph_input_i {
 public:
     llm_graph_input_pos(uint32_t n_pos_per_embd, llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ)
         : n_pos_per_embd(n_pos_per_embd), rope_section_order(rope_section_order) {}
-    virtual ~llm_graph_input_pos() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
-
     bool can_reuse(const llm_graph_params & params) override;
 
-    ggml_tensor * pos = nullptr; // I32 [n_batch]
+    ggml_tensor * pos = nullptr; // I32 [n_batch*n_pos_per_embd]
 
     const uint32_t n_pos_per_embd = 1;
     const llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ;
 };
 
-// temperature tuning, used by llama4
+// attention temperature by position (llama4)
 class llm_graph_input_attn_temp : public llm_graph_input_i {
 public:
     llm_graph_input_attn_temp(uint32_t n_attn_temp_floor_scale, float f_attn_temp_scale, float f_attn_temp_offset, bool attn_temp_pow = false)
         : n_attn_temp_floor_scale(n_attn_temp_floor_scale), f_attn_temp_scale(f_attn_temp_scale), f_attn_temp_offset(f_attn_temp_offset), attn_temp_pow(attn_temp_pow) {}
-    virtual ~llm_graph_input_attn_temp() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
-
     bool can_reuse(const llm_graph_params & params) override;
 
-    ggml_tensor * attn_scale = nullptr; // F32 [n_batch]
+    ggml_tensor * attn_scale = nullptr; // F32 [1, 1, n_batch]
 
     const uint32_t n_attn_temp_floor_scale;
     const float    f_attn_temp_scale;
@@ -223,7 +203,6 @@ public:
 class llm_graph_input_pos_bucket : public llm_graph_input_i {
 public:
     llm_graph_input_pos_bucket(const llama_hparams & hparams) : hparams(hparams) {}
-    virtual ~llm_graph_input_pos_bucket() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
 
@@ -234,10 +213,7 @@ public:
 
 class llm_graph_input_pos_bucket_kv : public llm_graph_input_i {
 public:
-    llm_graph_input_pos_bucket_kv(
-            const llama_hparams & hparams,
-            const llama_kv_cache_context * mctx) : hparams(hparams), mctx(mctx) {}
-    virtual ~llm_graph_input_pos_bucket_kv() = default;
+    llm_graph_input_pos_bucket_kv(const llama_hparams & hparams, const llama_kv_cache_context * mctx) : hparams(hparams), mctx(mctx) {}
 
     void set_input(const llama_ubatch * ubatch) override;
 
@@ -250,17 +226,13 @@ public:
 
 class llm_graph_input_out_ids : public llm_graph_input_i {
 public:
-    llm_graph_input_out_ids(
-            const llama_hparams & hparams,
-            const llama_cparams & cparams,
-            uint32_t n_outputs) : hparams(hparams), cparams(cparams), n_outputs(n_outputs) {}
-    virtual ~llm_graph_input_out_ids() = default;
+    llm_graph_input_out_ids(const llama_hparams & hparams, const llama_cparams & cparams, uint32_t n_outputs)
+        : hparams(hparams), cparams(cparams), n_outputs(n_outputs) {}
 
     void set_input(const llama_ubatch * ubatch) override;
-
     bool can_reuse(const llm_graph_params & params) override;
 
-    ggml_tensor * out_ids; // I32 [n_outputs]
+    ggml_tensor * out_ids = nullptr; // I32 [n_outputs]
 
     const llama_hparams hparams;
     const llama_cparams cparams;
@@ -268,14 +240,12 @@ public:
     const uint32_t n_outputs;
 };
 
-// random expert ids for the MoE GEMMs, for benchmarks only (env: LLAMA_MOE_RANDOM_ROUTING)
+// random expert ids for the MoE GEMMs, benchmark only (cparams.moe_random_routing)
 class llm_graph_input_moe_ids : public llm_graph_input_i {
 public:
     llm_graph_input_moe_ids(int64_t n_expert) : n_expert(n_expert) {}
-    virtual ~llm_graph_input_moe_ids() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
-
     bool can_reuse(const llm_graph_params & params) override;
 
     ggml_tensor * ids = nullptr; // I32 [n_expert_used_max, n_tokens]
@@ -286,11 +256,10 @@ public:
 class llm_graph_input_mean : public llm_graph_input_i {
 public:
     llm_graph_input_mean(const llama_cparams & cparams) : cparams(cparams) {}
-    virtual ~llm_graph_input_mean() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
 
-    ggml_tensor * mean; // F32 [n_batch, n_batch]
+    ggml_tensor * mean = nullptr; // F32 [n_batch, n_seqs_unq]
 
     const llama_cparams cparams;
 };
@@ -298,11 +267,10 @@ public:
 class llm_graph_input_cls : public llm_graph_input_i {
 public:
     llm_graph_input_cls(const llama_cparams & cparams, const llm_arch arch) : cparams(cparams), arch(arch) {}
-    virtual ~llm_graph_input_cls() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
 
-    ggml_tensor * cls; // I32 [n_batch]
+    ggml_tensor * cls = nullptr; // I32 [n_seqs_unq]
 
     const llama_cparams cparams;
     const llm_arch arch;
@@ -311,27 +279,24 @@ public:
 class llm_graph_input_rs : public llm_graph_input_i {
 public:
     llm_graph_input_rs(const llama_memory_recurrent_context * mctx) : mctx(mctx) {}
-    virtual ~llm_graph_input_rs() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
-
     bool can_reuse(const llm_graph_params & params) override;
 
-    ggml_tensor * s_copy;  // I32 [n_rs]
+    ggml_tensor * s_copy = nullptr; // I32 [n_rs]
 
-    // views of s_copy, computed once per graph
-    // and shared across layers which use build_rs
-    ggml_tensor * s_copy_main; // I32 [n_seqs]
-    ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
+    // views of s_copy shared by the layers
+    ggml_tensor * s_copy_main = nullptr; // I32 [n_seqs]
+    ggml_tensor * s_copy_tail = nullptr; // I32 [n_rs - 1]
 
-    // rs_replay: the ubatch first replays the kept pending tokens of the last ubatch (none is a no-op)
+    // rs_replay: the ubatch first replays the kept pending tokens of the last one
     bool          has_rep  = false;
-    int64_t       n_conv   = 0;       // conv window columns, the widest conv of the model
+    int64_t       n_conv   = 0;       // columns of the widest conv window of the model
     int64_t       n_pend   = 0;       // pending slots per seq
-    ggml_tensor * rep_n    = nullptr; // I32 [n_seqs], kept pending tokens
-    ggml_tensor * rep_cols = nullptr; // I32 [n_conv, n_seqs], conv history columns of the window after the kept tokens
+    ggml_tensor * rep_n    = nullptr; // I32 [n_seqs] kept pending tokens
+    ggml_tensor * rep_cols = nullptr; // I32 [n_conv, n_seqs] conv history columns after the kept tokens
 
-    // views of rep_cols for the delta-net conv and the PLE conv windows, computed once per graph and shared across layers
+    // rep_cols narrowed to the delta-net conv and to the PLE conv window
     ggml_tensor * rep_cols_r = nullptr;
     ggml_tensor * rep_cols_p = nullptr;
 
@@ -339,54 +304,46 @@ public:
 
     const llama_memory_recurrent_context * mctx;
 
-    // used in view offsets, need to match for valid graph reuse
-    uint32_t head;
-    int32_t rs_z;
+    // baked into view offsets of the graph
+    uint32_t head = 0;
+    int32_t  rs_z = 0;
 
-    // the states are read from the cache, see llama_memory_recurrent_context::get_rs_in_place
-    bool rs_in_place;
+    // the states are read from their own cells, see llama_memory_recurrent_context::get_rs_in_place
+    bool rs_in_place = false;
 
-    // rows to gather, shared by all layers; empty when rs_in_place
-    ggml_tensor * s_copy_rows; // I32 [n_rs] or [0]
+    ggml_tensor * s_copy_rows = nullptr; // I32 [n_rs] rows to gather, [0] when rs_in_place
 };
 
 class llm_graph_input_cross_embd : public llm_graph_input_i {
 public:
-    llm_graph_input_cross_embd(
-            const llama_cross * cross) : cross(cross) {}
-    virtual ~llm_graph_input_cross_embd() = default;
+    llm_graph_input_cross_embd(const llama_cross * cross) : cross(cross) {}
 
     void set_input(const llama_ubatch * ubatch) override;
 
-    ggml_tensor * cross_embd; // F32 [n_embd, n_outputs_enc]
+    ggml_tensor * cross_embd = nullptr; // F32 [n_embd, n_outputs_enc]
 
     const llama_cross * cross;
 };
 
-// KQ mask and the optional per-sequence cell rows of a unified cache (see ggml_flash_attn_ext_rows)
-// the mask has two shapes depending on whether `rows` is used:
-//   rows != nullptr: [n_kv_rows, n_batch/n_slices, 1, n_slices]
-//   rows == nullptr: [n_kv,      n_batch/n_stream, 1, n_stream]
+// KQ mask, with the per-sequence cell rows of a unified cache when rows is set (see ggml_flash_attn_ext_rows):
+//   rows != nullptr: raw is [n_kv_rows, n_batch/n_slices, 1, n_slices]
+//   rows == nullptr: raw is [n_kv,      n_batch/n_stream, 1, n_stream]
 struct llm_attn_mask {
     ggml_tensor * raw  = nullptr;
     ggml_tensor * rows = nullptr; // I32 [n_kv_rows, n_slices]
     uint32_t      n_kv = 0;
 
-    // fill every token of a sequence with the mask row of its first token (dspark draft blocks)
+    // every token of a sequence gets the mask row of its first token (dspark draft blocks)
     bool block_uniform = false;
 };
 
 class llm_graph_input_attn_no_cache : public llm_graph_input_i {
 public:
-    llm_graph_input_attn_no_cache(const llama_hparams & hparams, const llama_cparams & cparams) :
-        hparams(hparams),
-        cparams(cparams) {
-    }
-    ~llm_graph_input_attn_no_cache() = default;
+    llm_graph_input_attn_no_cache(const llama_hparams & hparams, const llama_cparams & cparams) : hparams(hparams), cparams(cparams) {}
 
     void set_input(const llama_ubatch * ubatch) override;
 
-    // n_tokens == n_batch, n_kv == n_tokens padded to 256
+    // n_kv is n_batch padded to 256
     llm_attn_mask self_attn_mask;
     llm_attn_mask self_attn_mask_swa;
 
@@ -396,18 +353,10 @@ public:
 
 class llm_graph_input_attn_kv : public llm_graph_input_i {
 public:
-    llm_graph_input_attn_kv(
-            const llama_hparams & hparams,
-            const llama_cparams & cparams,
-            const llama_kv_cache_context * mctx) :
-        hparams(hparams),
-        cparams(cparams),
-        mctx(mctx) {
-    }
-    ~llm_graph_input_attn_kv() = default;
+    llm_graph_input_attn_kv(const llama_hparams & hparams, const llama_cparams & cparams, const llama_kv_cache_context * mctx)
+        : hparams(hparams), cparams(cparams), mctx(mctx) {}
 
     void set_input(const llama_ubatch * ubatch) override;
-
     bool can_reuse(const llm_graph_params & params) override;
 
     ggml_tensor * get_k_idxs() const { return self_k_idxs; }
@@ -418,38 +367,27 @@ public:
 
     llm_attn_mask self_attn_mask;
 
-    // note: assumes v_rot^2 == I
+    // per layer, v_rot is its own inverse
     std::vector<ggml_tensor *> self_k_rot;
     std::vector<ggml_tensor *> self_v_rot;
 
-    // note: these have to be copies because in order to be able to reuse a graph, its inputs
-    //       need to carry these parameters with them. otherwise, they can point to freed
-    //       llm_graph_params from a previous batch, causing stack-use-after-return
+    // copies: a reused graph outlives the llm_graph_params it was built from
     const llama_hparams hparams;
     const llama_cparams cparams;
 
     const llama_kv_cache_context * mctx;
 };
 
-// V-less input for the KV cache
-// ref: https://github.com/ggml-org/llama.cpp/pull/19067
+// the cache holds K only
 class llm_graph_input_attn_k : public llm_graph_input_i {
 public:
-    llm_graph_input_attn_k(
-            const llama_hparams & hparams,
-            const llama_cparams & cparams,
-            const llama_kv_cache_context * mctx) :
-        hparams(hparams),
-        cparams(cparams),
-        mctx(mctx) {
-    }
-    ~llm_graph_input_attn_k() = default;
+    llm_graph_input_attn_k(const llama_hparams & hparams, const llama_cparams & cparams, const llama_kv_cache_context * mctx)
+        : hparams(hparams), cparams(cparams), mctx(mctx) {}
 
     void set_input(const llama_ubatch * ubatch) override;
-
     bool can_reuse(const llm_graph_params & params) override;
 
-    // like can_reuse, but does not re-bind mctx
+    // can_reuse without binding mctx to params.mctx
     bool can_reuse_impl(const llm_graph_params & params);
 
     ggml_tensor * get_k_idxs() const { return self_k_idxs; }
@@ -466,21 +404,13 @@ public:
 
 class llm_graph_input_attn_k_dsa : public llm_graph_input_i {
 public:
-    llm_graph_input_attn_k_dsa(
-            const llama_hparams & hparams,
-            const llama_cparams & cparams,
-            const llama_kv_cache_dsa_context * mctx) :
-        hparams(hparams),
-        cparams(cparams),
-        mctx(mctx) {
-    }
-    ~llm_graph_input_attn_k_dsa() = default;
+    llm_graph_input_attn_k_dsa(const llama_hparams & hparams, const llama_cparams & cparams, const llama_kv_cache_dsa_context * mctx)
+        : hparams(hparams), cparams(cparams), mctx(mctx) {}
 
     void set_input(const llama_ubatch * ubatch) override;
-
     bool can_reuse(const llm_graph_params & params) override;
 
-    // like can_reuse, but does not re-bind mctx
+    // can_reuse without binding mctx to params.mctx
     bool can_reuse_impl(const llm_graph_params & params);
 
     ggml_tensor * get_k_idxs_mla() const { return self_k_idxs_mla; }
@@ -500,21 +430,16 @@ public:
     const llama_kv_cache_dsa_context * mctx;
 };
 
-// DSA input (full-attention layers + indexer) with K-only input for the SWA layers
+// DSA input for the full-attention layers and the indexer, K-only input for the SWA layers
 class llm_graph_input_attn_k_dsa_iswa : public llm_graph_input_i {
 public:
     llm_graph_input_attn_k_dsa_iswa(
             std::unique_ptr<llm_graph_input_attn_k_dsa> inp_dsa,
             std::unique_ptr<llm_graph_input_attn_k>     inp_swa,
-            const llama_kv_cache_dsa_iswa_context *     mctx) :
-        inp_dsa(std::move(inp_dsa)),
-        inp_swa(std::move(inp_swa)),
-        mctx(mctx) {
-    }
-    ~llm_graph_input_attn_k_dsa_iswa() = default;
+            const llama_kv_cache_dsa_iswa_context *     mctx)
+        : inp_dsa(std::move(inp_dsa)), inp_swa(std::move(inp_swa)), mctx(mctx) {}
 
     void set_input(const llama_ubatch * ubatch) override;
-
     bool can_reuse(const llm_graph_params & params) override;
 
     llm_graph_input_attn_k_dsa * get_dsa() const { return inp_dsa.get(); }
@@ -526,17 +451,12 @@ public:
     const llama_kv_cache_dsa_iswa_context * mctx;
 };
 
-// standard K/V attention input against the base cache, plus destination indices for the indexer key cache
+// K/V input of the base cache, with the destination indices of the indexer key cache
 class llm_graph_input_attn_kv_msa : public llm_graph_input_attn_kv {
 public:
-    llm_graph_input_attn_kv_msa(
-            const llama_hparams & hparams,
-            const llama_cparams & cparams,
-            const llama_kv_cache_msa_context * mctx);
-    ~llm_graph_input_attn_kv_msa() = default;
+    llm_graph_input_attn_kv_msa(const llama_hparams & hparams, const llama_cparams & cparams, const llama_kv_cache_msa_context * mctx);
 
     void set_input(const llama_ubatch * ubatch) override;
-
     bool can_reuse(const llm_graph_params & params) override;
 
     ggml_tensor * get_k_idxs_idx() const { return self_k_idxs_idx; }
@@ -548,18 +468,10 @@ public:
 
 class llm_graph_input_attn_kv_iswa : public llm_graph_input_i {
 public:
-    llm_graph_input_attn_kv_iswa(
-            const llama_hparams & hparams,
-            const llama_cparams & cparams,
-            const llama_kv_cache_iswa_context * mctx) :
-        hparams(hparams),
-        cparams(cparams),
-        mctx(mctx) {
-    }
-    ~llm_graph_input_attn_kv_iswa() = default;
+    llm_graph_input_attn_kv_iswa(const llama_hparams & hparams, const llama_cparams & cparams, const llama_kv_cache_iswa_context * mctx)
+        : hparams(hparams), cparams(cparams), mctx(mctx) {}
 
     void set_input(const llama_ubatch * ubatch) override;
-
     bool can_reuse(const llm_graph_params & params) override;
 
     ggml_tensor * get_k_idxs()     const { return self_k_idxs; }
@@ -589,18 +501,10 @@ public:
 
 class llm_graph_input_attn_k_iswa : public llm_graph_input_i {
 public:
-    llm_graph_input_attn_k_iswa(
-            const llama_hparams & hparams,
-            const llama_cparams & cparams,
-            const llama_kv_cache_iswa_context * mctx) :
-        hparams(hparams),
-        cparams(cparams),
-        mctx(mctx) {
-    }
-    ~llm_graph_input_attn_k_iswa() = default;
+    llm_graph_input_attn_k_iswa(const llama_hparams & hparams, const llama_cparams & cparams, const llama_kv_cache_iswa_context * mctx)
+        : hparams(hparams), cparams(cparams), mctx(mctx) {}
 
     void set_input(const llama_ubatch * ubatch) override;
-
     bool can_reuse(const llm_graph_params & params) override;
 
     ggml_tensor * get_k_idxs()     const { return self_k_idxs; }
@@ -621,16 +525,10 @@ public:
     const llama_kv_cache_iswa_context * mctx;
 };
 
-// DSV4 raw graph inputs are SWA-only, but their mask may be stream-shaped
-// so raw K can be concatenated with DSV4 compressed K in one attention op.
+// SWA-only raw cache of DSV4; its mask is stream-shaped so that raw K concatenates with compressed K
 class llm_graph_input_dsv4_raw {
 public:
-    llm_graph_input_dsv4_raw(
-            const llama_cparams & cparams,
-            const llama_kv_cache_dsv4_raw_context * mctx) :
-        cparams(cparams),
-        mctx(mctx) {
-    }
+    llm_graph_input_dsv4_raw(const llama_cparams & cparams, const llama_kv_cache_dsv4_raw_context * mctx) : cparams(cparams), mctx(mctx) {}
 
     void set_input(const llama_ubatch * ubatch);
 
@@ -649,35 +547,28 @@ public:
 
 class llm_graph_input_dsv4 : public llm_graph_input_i {
 public:
+    // inputs of one compressed cache; a tensor is nullptr when its plan vector is empty
     struct comp_input {
-        ggml_tensor * state_pos        = nullptr; // I32 [n_state]
-        ggml_tensor * state_persist_src_idxs = nullptr; // I32 [n_state_persist]
-        ggml_tensor * state_persist_dst_idxs = nullptr; // I32 [n_state_persist]
-        ggml_tensor * state_restore_src_idxs = nullptr; // I32 [n_state_restore]
-        ggml_tensor * state_restore_dst_idxs = nullptr; // I32 [n_state_restore]
+        ggml_tensor * state_pos               = nullptr; // I32 [n_state]
+        ggml_tensor * state_persist_src_idxs  = nullptr; // I32 [n_state_persist]
+        ggml_tensor * state_persist_dst_idxs  = nullptr; // I32 [n_state_persist]
+        ggml_tensor * state_restore_src_idxs  = nullptr; // I32 [n_state_restore]
+        ggml_tensor * state_restore_dst_idxs  = nullptr; // I32 [n_state_restore]
         ggml_tensor * state_snapshot_src_idxs = nullptr; // I32 [n_state_snapshot]
         ggml_tensor * state_snapshot_dst_idxs = nullptr; // I32 [n_state_snapshot]
-        ggml_tensor * state_read_idxs  = nullptr; // I32 [ratio*n_state_write]
-        ggml_tensor * state_write_idxs = nullptr; // I64 [n_state_write]
-        ggml_tensor * state_write_pos  = nullptr; // I32 [n_state_write]
+        ggml_tensor * state_read_idxs         = nullptr; // I32 [ratio*n_state_write]
+        ggml_tensor * state_write_idxs        = nullptr; // I64 [n_state_write]
+        ggml_tensor * state_write_pos         = nullptr; // I32 [n_state_write]
 
-        ggml_tensor * kq_mask    = nullptr; // F32 [n_kv, n_batch/n_stream, 1, n_stream]
+        ggml_tensor * kq_mask = nullptr; // [n_kv, n_batch/n_stream, 1, n_stream]
 
         std::vector<ggml_tensor *> k_rot;
     };
 
-    llm_graph_input_dsv4(
-            const llama_cparams & cparams,
-            std::unique_ptr<llm_graph_input_dsv4_raw> inp_raw,
-            const llama_kv_cache_dsv4_context * mctx) :
-        inp_raw(std::move(inp_raw)),
-        cparams(cparams),
-        mctx(mctx) {
-    }
-    ~llm_graph_input_dsv4() = default;
+    llm_graph_input_dsv4(const llama_cparams & cparams, std::unique_ptr<llm_graph_input_dsv4_raw> inp_raw, const llama_kv_cache_dsv4_context * mctx)
+        : inp_raw(std::move(inp_raw)), cparams(cparams), mctx(mctx) {}
 
     void set_input(const llama_ubatch * ubatch) override;
-
     bool can_reuse(const llm_graph_params & params) override;
 
     llm_graph_input_dsv4_raw * get_raw() const { return inp_raw.get(); }
@@ -699,147 +590,86 @@ public:
 class llm_graph_input_attn_cross : public llm_graph_input_i {
 public:
     llm_graph_input_attn_cross(const llama_cross * cross) : cross(cross) {}
-    ~llm_graph_input_attn_cross() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
-
 
     llm_attn_mask cross_attn_mask;
 
     const llama_cross * cross = nullptr;
 };
 
-class llm_graph_input_mem_hybrid : public llm_graph_input_i {
+// attention input and recurrent input of a hybrid memory, both filled from the halves of mctx;
+// the instances are the llm_graph_input_mem_hybrid* classes below, defined in llama-graph.cpp
+template <typename attn_t, typename mctx_t>
+class llm_graph_input_mem_hybrid_of : public llm_graph_input_i {
 public:
-    llm_graph_input_mem_hybrid(
+    llm_graph_input_mem_hybrid_of(
             const llama_cparams & cparams,
-            std::unique_ptr<llm_graph_input_attn_kv> inp_attn,
-            std::unique_ptr<llm_graph_input_rs>      inp_rs,
-            const llama_memory_hybrid_context *      mctx) :
-        inp_attn(std::move(inp_attn)),
-        inp_rs(std::move(inp_rs)),
-        cparams(cparams),
-        mctx(mctx) { }
-    virtual ~llm_graph_input_mem_hybrid() = default;
+            std::unique_ptr<attn_t> inp_attn,
+            std::unique_ptr<llm_graph_input_rs> inp_rs,
+            const mctx_t * mctx)
+        : inp_attn(std::move(inp_attn)), inp_rs(std::move(inp_rs)), cparams(cparams), mctx(mctx) {}
 
     void set_input(const llama_ubatch * ubatch) override;
-
     bool can_reuse(const llm_graph_params & params) override;
 
-    std::unique_ptr<llm_graph_input_attn_kv> inp_attn;
-    std::unique_ptr<llm_graph_input_rs>      inp_rs;
+    std::unique_ptr<attn_t> inp_attn;
+    std::unique_ptr<llm_graph_input_rs> inp_rs;
 
-    llm_graph_input_attn_kv * get_attn() const { return inp_attn.get(); }
-    llm_graph_input_rs      * get_recr() const { return inp_rs.get(); }
+    attn_t             * get_attn() const { return inp_attn.get(); }
+    llm_graph_input_rs * get_recr() const { return inp_rs.get(); }
 
     const llama_cparams cparams;
 
-    const llama_memory_hybrid_context * mctx;
+    const mctx_t * mctx;
 };
 
-class llm_graph_input_mem_hybrid_k : public llm_graph_input_i {
+extern template class llm_graph_input_mem_hybrid_of<llm_graph_input_attn_kv,      llama_memory_hybrid_context>;
+extern template class llm_graph_input_mem_hybrid_of<llm_graph_input_attn_k,       llama_memory_hybrid_context>;
+extern template class llm_graph_input_mem_hybrid_of<llm_graph_input_attn_kv_iswa, llama_memory_hybrid_iswa_context>;
+
+class llm_graph_input_mem_hybrid : public llm_graph_input_mem_hybrid_of<llm_graph_input_attn_kv, llama_memory_hybrid_context> {
 public:
-    llm_graph_input_mem_hybrid_k(
-            const llama_cparams & cparams,
-            std::unique_ptr<llm_graph_input_attn_k> inp_attn,
-            std::unique_ptr<llm_graph_input_rs>      inp_rs,
-            const llama_memory_hybrid_context *      mctx) :
-        inp_attn(std::move(inp_attn)),
-        inp_rs(std::move(inp_rs)),
-        cparams(cparams),
-        mctx(mctx) { }
-    virtual ~llm_graph_input_mem_hybrid_k() = default;
-
-    void set_input(const llama_ubatch * ubatch) override;
-
-    bool can_reuse(const llm_graph_params & params) override;
-
-    std::unique_ptr<llm_graph_input_attn_k> inp_attn;
-    std::unique_ptr<llm_graph_input_rs>      inp_rs;
-
-    llm_graph_input_attn_k * get_attn() const { return inp_attn.get(); }
-    llm_graph_input_rs      * get_recr() const { return inp_rs.get(); }
-
-    const llama_cparams cparams;
-
-    const llama_memory_hybrid_context * mctx;
+    using llm_graph_input_mem_hybrid_of::llm_graph_input_mem_hybrid_of;
 };
 
-class llm_graph_input_mem_hybrid_iswa : public llm_graph_input_i {
+class llm_graph_input_mem_hybrid_k : public llm_graph_input_mem_hybrid_of<llm_graph_input_attn_k, llama_memory_hybrid_context> {
 public:
-    llm_graph_input_mem_hybrid_iswa(
-            const llama_cparams & cparams,
-            std::unique_ptr<llm_graph_input_attn_kv_iswa> inp_attn,
-            std::unique_ptr<llm_graph_input_rs>          inp_rs,
-            const llama_memory_hybrid_iswa_context *     mctx) :
-        inp_attn(std::move(inp_attn)),
-        inp_rs(std::move(inp_rs)),
-        cparams(cparams),
-        mctx(mctx) { }
-    virtual ~llm_graph_input_mem_hybrid_iswa() = default;
-
-    void set_input(const llama_ubatch * ubatch) override;
-
-    bool can_reuse(const llm_graph_params & params) override;
-
-    std::unique_ptr<llm_graph_input_attn_kv_iswa> inp_attn;
-    std::unique_ptr<llm_graph_input_rs>          inp_rs;
-
-    llm_graph_input_attn_kv_iswa * get_attn() const { return inp_attn.get(); }
-    llm_graph_input_rs           * get_recr() const { return inp_rs.get(); }
-
-    const llama_cparams cparams;
-
-    const llama_memory_hybrid_iswa_context * mctx;
+    using llm_graph_input_mem_hybrid_of::llm_graph_input_mem_hybrid_of;
 };
 
-// hybrid iswa memory with a per-head attention bias that depends on the distance from the query to the cell (Inkling)
-// the KQ masks are always dense (rows == nullptr) and are filled from the same cells as the distances, so that the bias
-// gathered by distance lines up with the mask
-class llm_graph_input_mem_hybrid_iswa_rel : public llm_graph_input_i {
+class llm_graph_input_mem_hybrid_iswa : public llm_graph_input_mem_hybrid_of<llm_graph_input_attn_kv_iswa, llama_memory_hybrid_iswa_context> {
+public:
+    using llm_graph_input_mem_hybrid_of::llm_graph_input_mem_hybrid_of;
+};
+
+// hybrid iswa memory with a per-head attention bias gathered by the distance from the query to the cell (Inkling);
+// its KQ masks are always dense (rows == nullptr), so that the bias lines up with the mask
+class llm_graph_input_mem_hybrid_iswa_rel : public llm_graph_input_mem_hybrid_of<llm_graph_input_attn_kv_iswa, llama_memory_hybrid_iswa_context> {
 public:
     llm_graph_input_mem_hybrid_iswa_rel(
             const llama_cparams & cparams,
             std::unique_ptr<llm_graph_input_attn_kv_iswa> inp_attn,
-            std::unique_ptr<llm_graph_input_rs>          inp_rs,
-            const llama_memory_hybrid_iswa_context *     mctx,
+            std::unique_ptr<llm_graph_input_rs>           inp_rs,
+            const llama_memory_hybrid_iswa_context *      mctx,
             uint32_t extent,
-            uint32_t extent_swa) :
-        inp_attn(std::move(inp_attn)),
-        inp_rs(std::move(inp_rs)),
-        extent(extent),
-        extent_swa(extent_swa),
-        cparams(cparams),
-        mctx(mctx) { }
-    virtual ~llm_graph_input_mem_hybrid_iswa_rel() = default;
+            uint32_t extent_swa)
+        : llm_graph_input_mem_hybrid_of(cparams, std::move(inp_attn), std::move(inp_rs), mctx), extent(extent), extent_swa(extent_swa) {}
 
     void set_input(const llama_ubatch * ubatch) override;
-
     bool can_reuse(const llm_graph_params & params) override;
 
-    std::unique_ptr<llm_graph_input_attn_kv_iswa> inp_attn;
-    std::unique_ptr<llm_graph_input_rs>          inp_rs;
-
-    llm_graph_input_attn_kv_iswa * get_attn() const { return inp_attn.get(); }
-    llm_graph_input_rs           * get_recr() const { return inp_rs.get(); }
-
-    // distance from the token to the cell, extent for the empty, future and more distant cells
+    // distance from the token to the cell; extent for empty, future and more distant cells
     ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
     ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
 
     const uint32_t extent;
     const uint32_t extent_swa;
-
-    const llama_cparams cparams;
-
-    const llama_memory_hybrid_iswa_context * mctx;
 };
 
 class llm_graph_input_sampling : public llm_graph_input_i {
 public:
-    llm_graph_input_sampling(std::map<llama_seq_id, llama_sampler *> samplers) :
-        samplers(std::move(samplers)) { }
-    virtual ~llm_graph_input_sampling() = default;
+    llm_graph_input_sampling(std::map<llama_seq_id, llama_sampler *> samplers) : samplers(std::move(samplers)) {}
 
     void set_input(const llama_ubatch * ubatch) override;
     bool can_reuse(const llm_graph_params & params) override;
@@ -848,16 +678,10 @@ public:
 };
 
 //
-// llm_graph_result
+// graph result
 //
 
-// these objects deliver the result from the graph build process back to the llama_context
-// note that the input tensors created for the graph are referenced here - the goal is to be able to populate their
-//   specific data, by calling the set_inputs() method
-// along with the input tensors, the object also provides commonly used outputs tensors, such as logits, embeddings, etc.
-//   these are used by the llama_context to extact the relevant data, based on the compute parameters
-
-// callback that allows us to apply custom logic to each tensor (e.g. ggml-alloc, offloading, etc.)
+// called for each named tensor of the graph (naming, offloading, ...)
 using llm_graph_cb = std::function<void(const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il)>;
 
 class llm_graph_result;
@@ -867,7 +691,7 @@ struct llm_graph_params {
 
     llama_cparams cparams;
 
-    llama_ubatch ubatch; // note: intentionally make a copy
+    llama_ubatch ubatch; // a copy on purpose
 
     llm_graph_type gtype;
 
@@ -880,9 +704,9 @@ struct llm_graph_params {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
-    ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (write)
+    ggml_tensor * layer_inp_dev = nullptr; // own layer input device buffer (written)
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
-    ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
+    ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (written)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
     const llama_weight_scales * w_scales = nullptr;
 
@@ -891,16 +715,7 @@ struct llm_graph_params {
     static bool samplers_equal(
           const std::map<llama_seq_id, llama_sampler *> & lhs,
           const std::map<llama_seq_id, llama_sampler *> & rhs) {
-        if (lhs.size() != rhs.size()) {
-            return false;
-        }
-        for (const auto & [seq_id, sampler] : lhs) {
-            auto it = rhs.find(seq_id);
-            if (it == rhs.end() || it->second != sampler) {
-                return false;
-            }
-        }
-        return true;
+        return lhs == rhs;
     }
 
     uint32_t n_outputs;
@@ -909,71 +724,59 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
-    // return true if the "other" params would result in a graph with the same topology as with the current params
-    //   having the same topology allows us to reuse the graph in some cases
+    // true if other gives a graph of the same topology, which allows reusing the graph built from these params
     bool allow_reuse(const llm_graph_params & other) const {
-        // first check the ubatch
-        bool can_reuse_ubatch =
-            ubatch.equal_seqs() == other.ubatch.equal_seqs() &&
-            ubatch.n_tokens     == other.ubatch.n_tokens &&
-            ubatch.n_seq_tokens == other.ubatch.n_seq_tokens &&
-            ubatch.n_seqs       == other.ubatch.n_seqs &&
-            ubatch.n_seqs_unq   == other.ubatch.n_seqs_unq &&
-            ubatch.is_mixed()   == other.ubatch.is_mixed() &&
-            (
-                (!ubatch.token && !other.ubatch.token) ||
-                (!ubatch.embd  && !other.ubatch.embd)  ||
-                (ubatch.token && other.ubatch.token && ubatch.embd && other.ubatch.embd)
-            ) &&
-            (!ubatch.embd_state == !other.ubatch.embd_state) &&
-            (!ubatch.embd_row   == !other.ubatch.embd_row);
+        const llama_ubatch & a = ubatch;
+        const llama_ubatch & b = other.ubatch;
 
-        // when we split the batch using "equal_seqs" we have to verify that the participating sequences are the same
-        //   the reason is because the set of attention streams would be different for different sequences
-        if (can_reuse_ubatch && ubatch.equal_seqs()) {
-            if (!ubatch.data) {
-                // if the old ubatch does not own it's data, then we cannot guarantee that it is still alive, and
-                //   therefore we cannot perform the sequence id check. normally should never happen
-                can_reuse_ubatch = false;
-            } else {
-                for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
-                    can_reuse_ubatch &= ubatch.seq_id_unq[s] == other.ubatch.seq_id_unq[s];
-                }
-            }
-        }
+        const bool same_kind =
+            (!a.token && !b.token) ||
+            (!a.embd  && !b.embd)  ||
+            (a.token && b.token && a.embd && b.embd);
 
-        if (!can_reuse_ubatch) {
+        if (a.equal_seqs() != b.equal_seqs() ||
+            a.n_tokens     != b.n_tokens     ||
+            a.n_seq_tokens != b.n_seq_tokens ||
+            a.n_seqs       != b.n_seqs       ||
+            a.n_seqs_unq   != b.n_seqs_unq   ||
+            a.is_mixed()   != b.is_mixed()   ||
+            !same_kind                       ||
+            !a.embd_state  != !b.embd_state  ||
+            !a.embd_row    != !b.embd_row) {
             return false;
         }
 
-        if (n_outputs != other.n_outputs) {
-            return false;
-        }
-
-        if (!samplers_equal(samplers, other.samplers)) {
-            return false;
-        }
-
-        if (samplers.size() > 0) {
-            if (!ubatch.data || !other.ubatch.data) {
+        // with equal_seqs the attention streams follow the sequences, which then have to be the same ones
+        if (a.equal_seqs()) {
+            // an old ubatch that does not own its data may no longer be alive
+            if (!a.data) {
                 return false;
             }
-
-            // check that the outputs are the same for all samplers
-            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-                if (ubatch.output[i]    != other.ubatch.output[i] ||
-                    ubatch.seq_id[i][0] != other.ubatch.seq_id[i][0]) {
+            for (uint32_t s = 0; s < a.n_seqs_unq; ++s) {
+                if (a.seq_id_unq[s] != b.seq_id_unq[s]) {
                     return false;
                 }
             }
         }
 
-        // TODO: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448035248
-        if (cparams.nextn_layer_offset != other.cparams.nextn_layer_offset) {
+        if (n_outputs != other.n_outputs || !samplers_equal(samplers, other.samplers)) {
             return false;
         }
 
+        // the sampler chains are attached to the output rows of their sequences
+        if (!samplers.empty()) {
+            if (!a.data || !b.data) {
+                return false;
+            }
+            for (uint32_t i = 0; i < a.n_tokens; ++i) {
+                if (a.output[i] != b.output[i] || a.seq_id[i][0] != b.seq_id[i][0]) {
+                    return false;
+                }
+            }
+        }
+
         return
+            cparams.nextn_layer_offset      == other.cparams.nextn_layer_offset      &&
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
@@ -996,6 +799,7 @@ struct llm_graph_fused_node {
     int il;
 };
 
+// what a graph build hands back to the llama_context: the graph, its inputs (filled with set_inputs) and its outputs
 class llm_graph_result {
 public:
     llm_graph_result(int64_t max_nodes);
@@ -1022,18 +826,14 @@ public:
     void set_inputs(const llama_ubatch * ubatch);
     void set_outputs(const llm_graph_params & params);
 
-    // try to update the existing graph result using the new graph parameters in order to reuse it
-    // this can only be done if we determine that the resulting graph using the new graph parameters
-    //   would be identical to the existing graph. in that case, we simply have to update the memory
-    //   contexts of the input tensors of the graph and we can reuse it for another computation
-    // return true if the graph was updated and can be reused
+    // true if the graph that params would build is this one; the inputs are then bound to the memory context of params
     bool can_reuse(const llm_graph_params & params);
 
     llm_graph_input_i * add_input(llm_graph_input_ptr input);
 
     void add_fused_node(llm_graph_fused_node result);
 
-    // Hadamard-transformed activations, keyed by (input, rotation): folded weights that read the same activation share one transform
+    // Hadamard-transformed activations by (input, rotation): folded weights reading the same activation share one
     ggml_tensor * get_hdmd_input(const ggml_tensor * cur, const ggml_tensor * rot) const;
     void          set_hdmd_input(const ggml_tensor * cur, const ggml_tensor * rot, ggml_tensor * res);
 
@@ -1041,13 +841,12 @@ public:
 
     void set_params(const llm_graph_params & params);
 
-    // important graph nodes
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
     ggml_tensor * t_logits      = nullptr;
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
-    ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before the final output norm
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1058,7 +857,7 @@ public:
 
     std::vector<ggml_tensor *> t_sampling_all;
 
-    // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
+    // [0] is the random routing input, the others are views of it
     std::vector<ggml_tensor *> t_moe_ids;
 
     std::vector<llm_graph_input_ptr> inputs;
@@ -1068,7 +867,6 @@ public:
 
     ggml_context_ptr ctx_compute;
 
-    // memory buffers used to evaluate the model
     std::unique_ptr<uint8_t[]> buf_compute_meta;
     size_t buf_compute_meta_size = 0;
 
@@ -1077,9 +875,7 @@ public:
 private:
     int64_t max_nodes;
 
-    // keep a copy of the previous graph parameters
-    // we will use this to determine whether the graph can be reused by comparing them with the new parameters
-    // note: these are updated after constructing the new graph
+    // params of the graph held, set after it is built
     llm_graph_params params;
 
     // env: LLAMA_GRAPH_RESULT_DEBUG
@@ -1089,10 +885,9 @@ private:
 using llm_graph_result_ptr = std::unique_ptr<llm_graph_result>;
 
 //
-// llm_graph_context
+// graph context
 //
 
-// used in build_rs to properly order writes and avoid unnecessary copies
 using llm_graph_get_rows_fn = std::function<ggml_tensor * (ggml_context *, ggml_tensor * states, ggml_tensor * ids)>;
 
 struct llm_graph_qkv {
@@ -1119,7 +914,7 @@ struct llm_graph_context {
     const int64_t n_layer;
     const int64_t n_layer_nextn;
     const int64_t n_rot;
-    const int64_t n_ctx;       // user-specified context size (can be different from n_ctx_train)
+    const int64_t n_ctx; // of the context, may differ from n_ctx_train
     const int64_t n_head;
     const int64_t n_head_kv;
     const int64_t n_embd_head_k;
@@ -1147,7 +942,7 @@ struct llm_graph_context {
 
     ggml_backend_sched_t sched;
 
-    ggml_backend_t backend_cpu; // TODO: needed by build_attn_mha, figure out a way to remove?
+    ggml_backend_t backend_cpu;
 
     const llama_adapter_cvec     * cvec;
     const llama_adapter_loras    * loras;
@@ -1155,7 +950,7 @@ struct llm_graph_context {
     const llama_cross            * cross;
     const llama_moe_cache        * moe_cache;
 
-    const llama_hadamard * hdmd;
+    const llama_hadamard * hdmd; // nullptr if the model folds no weight
 
     ggml_tensor * layer_inp_dev;
     ggml_tensor * layer_inp_src;
@@ -1177,12 +972,12 @@ struct llm_graph_context {
 
     void cb(ggml_tensor * cur, const char * name, int il) const;
 
-    // true when the last layer must be narrowed to the output rows before the nextn hidden state is captured
+    // the last layer is narrowed to the output rows before the nextn hidden state is captured
     bool crop_before_nextn(const ggml_tensor * inp_out_ids) const {
         return inp_out_ids != nullptr && (!cparams.embeddings_nextn || cparams.embeddings_nextn_masked);
     }
 
-    // true when the nextn hidden state must be narrowed to the output rows after it is captured
+    // the nextn hidden state is narrowed to the output rows after it is captured
     bool crop_after_nextn(const ggml_tensor * inp_out_ids) const {
         return inp_out_ids != nullptr && cparams.embeddings_nextn && !cparams.embeddings_nextn_masked;
     }
@@ -1191,37 +986,30 @@ struct llm_graph_context {
     // common
     //
 
-    ggml_tensor * build_cvec(
-             ggml_tensor * cur,
-                     int   il) const;
+    ggml_tensor * build_cvec(ggml_tensor * cur, int il) const;
 
-    // apply the activation-side transform of a Hadamard-folded weight, if any
-    ggml_tensor * build_hadamard_input(
-              ggml_tensor * w,
-              ggml_tensor * cur) const;
+    // cur through the activation-side transform of a Hadamard-folded weight w, or cur itself
+    ggml_tensor * build_hadamard_input(ggml_tensor * w, ggml_tensor * cur) const;
 
-    // scale tensor of a weight, nullptr if it has none
+    // scale tensors of a weight, nullptr if it has none
     ggml_tensor * get_weight_scale(const ggml_tensor * w) const;
     ggml_tensor * get_input_scale(const ggml_tensor * w) const;
 
-    // do mat_mul, while optionally apply lora and the weight scale
-    ggml_tensor * build_lora_mm(
-              ggml_tensor * w,
-              ggml_tensor * cur) const;
+    // mul_mat with the weight scales and the LoRA adapters of w
+    ggml_tensor * build_lora_mm(ggml_tensor * w, ggml_tensor * cur) const;
 
-    // do mat_mul_id, while optionally apply lora and the weight scale
-    // if slots is set, the experts are selected by slots instead of ids, from the MoE cache if cached (see llama_moe_cache::build_lookup)
+    // mul_mat_id with the weight scales and the LoRA adapters of w;
+    // with slots the experts are selected by slots, from the MoE cache if cached (see llama_moe_cache::build_lookup)
     ggml_tensor * build_lora_mm_id(
-              ggml_tensor * w,   // ggml_tensor * as
-              ggml_tensor * cur, // ggml_tensor * b
+              ggml_tensor * w,
+              ggml_tensor * cur,
               ggml_tensor * ids,
               ggml_tensor * slots  = nullptr,
                      bool   cached = true) const;
 
-    // rescale `cur` (the src1 of a matmul) by a power of two, computed from its maximum absolute
-    // keep both individual values and Q8 activation block sums within F16 range
-    llm_graph_amax_src1 build_amax_src1_f16(
-              ggml_tensor * cur) const;
+    // cur (src1 of a matmul) divided by a power of two taken from its maximum magnitude,
+    // so that its values and the sums of Q8 activation blocks stay within F16 range
+    llm_graph_amax_src1 build_amax_src1_f16(ggml_tensor * cur) const;
 
     ggml_tensor * build_norm(
              ggml_tensor * cur,
@@ -1230,9 +1018,7 @@ struct llm_graph_context {
            llm_norm_type   type,
                      int   il) const;
 
-
-    // compute Q, K, V projections with optional bias and reshape
-    // supports both fused wqkv and separate wq/wk/wv paths
+    // Q, K and V projections of cur, from the fused wqkv or from wq/wk/wv, with their biases
     llm_graph_qkv build_qkv(
         const llama_layer & layer,
               ggml_tensor * cur,
@@ -1241,7 +1027,7 @@ struct llm_graph_context {
                   int64_t   n_head_kv,
                       int   il) const;
 
-    // Set reshape to false to return contiguous projections before clamp/reshape.
+    // reshape == false: contiguous 2d projections, neither clamped nor split into heads
     llm_graph_qkv build_qkv(
         const llama_layer & layer,
               ggml_tensor * cur,
@@ -1267,7 +1053,7 @@ struct llm_graph_context {
        llm_ffn_gate_type   type_gate,
                      int   il) const;
 
-    // build MoE FFN without bias tensors
+    // MoE FFN without bias tensors
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
              ggml_tensor * gate_inp,
@@ -1317,16 +1103,16 @@ struct llm_graph_context {
     // inputs
     //
 
-    // tok_scale: applied to token rows only
+    // tok_scale applies to the token rows only
     ggml_tensor * build_inp_embd(ggml_tensor * tok_embd, float tok_scale = 1.0f) const;
 
-    // the state input of an MTP graph: rows of the h_nextn device buffer of ctx_state_src (see llama_set_ctx_state_src()),
-    // or uploaded from ubatch.embd_state
+    // state input of an MTP graph: rows of ctx_state_src's h_nextn device buffer (see llama_set_ctx_state_src()),
+    // or a host input for ubatch.embd_state
     ggml_tensor * build_inp_embd_state(llm_graph_input_embd_h * inp, int64_t n_embd_state) const;
 
     ggml_tensor * build_inp_pos() const;
 
-    // applies the RoPE of layer il, cur is returned as is if the layer has none
+    // RoPE of layer il; cur itself if the layer has none
     ggml_tensor * build_rope(ggml_tensor * cur, ggml_tensor * pos, int il) const;
 
     // same, for the lightning indexer
@@ -1365,16 +1151,18 @@ struct llm_graph_context {
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 
+    // the build_attn overloads take q_cur [n_embd_head_q, n_head_q, n_tokens], k_cur [n_embd_head_k, n_head_k, n_tokens],
+    // v_cur [n_embd_head_v, n_head_v, n_tokens], sinks [n_head_q] and v_mla [n_embd_head_v_mla, n_embd_head_v, n_head_v]
     ggml_tensor * build_attn(
             llm_graph_input_attn_no_cache * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
-            ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
-            ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
             ggml_tensor * kq_b,
-            ggml_tensor * sinks, // [n_head_q]
-            ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
+            ggml_tensor * sinks,
+            ggml_tensor * v_mla,
                   float   kq_scale,
                     int   il) const;
 
@@ -1384,12 +1172,12 @@ struct llm_graph_context {
             llm_graph_input_attn_kv * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
-            ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
-            ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
             ggml_tensor * kq_b,
-            ggml_tensor * sinks, // [n_head_q]
-            ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v] // TODO: remove
+            ggml_tensor * sinks,
+            ggml_tensor * v_mla, // must be nullptr
                   float   kq_scale,
                     int   il) const;
 
@@ -1399,12 +1187,12 @@ struct llm_graph_context {
             llm_graph_input_attn_k * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
-            ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
-            ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
             ggml_tensor * kq_b,
-            ggml_tensor * sinks, // [n_head_q]
-            ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
+            ggml_tensor * sinks,
+            ggml_tensor * v_mla,
                   float   kq_scale,
                     int   il) const;
 
@@ -1414,16 +1202,17 @@ struct llm_graph_context {
 
     llm_graph_input_attn_kv_msa * build_attn_inp_kv_msa(bool msa_enabled) const;
 
+    // k_cur is nullptr for a layer that reads the cache of another layer
     ggml_tensor * build_attn(
             llm_graph_input_attn_k_dsa * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
-            ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
-            ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
             ggml_tensor * kq_b,
-            ggml_tensor * sinks, // [n_head_q]
-            ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
+            ggml_tensor * sinks,
+            ggml_tensor * v_mla,
             ggml_tensor * top_k, // [n_indexer_top_k, n_tokens]
                   float   kq_scale,
                     int   il) const;
@@ -1434,7 +1223,7 @@ struct llm_graph_context {
             ggml_tensor * top_k,   // [n_top, n_tokens]
                     int   il) const;
 
-    // kq_mask with only the cells named by top_k left visible, for sparse attention
+    // kq_mask with only the cells named by top_k left visible
     ggml_tensor * build_top_k_mask(
             ggml_tensor * kq_mask, // [n_kv, n_tokens/n_stream, 1, n_stream]
             ggml_tensor * top_k,   // [n_top, n_tokens]
@@ -1444,34 +1233,33 @@ struct llm_graph_context {
 
     llm_graph_input_dsv4 * build_inp_dsv4() const;
 
-    // note: if k_cur or v_cur are not provided, they will not be stored in the memory
+    // a k_cur or v_cur that is nullptr is not stored in the memory
     ggml_tensor * build_attn(
             llm_graph_input_attn_kv_iswa * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
-            ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens] optional
-            ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens] optional
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
             ggml_tensor * kq_b,
-            ggml_tensor * sinks, // [n_head_q]
-            ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
+            ggml_tensor * sinks,
+            ggml_tensor * v_mla,
                   float   kq_scale,
                     int   il) const;
 
     llm_graph_input_attn_k_iswa * build_attn_inp_k_iswa() const;
 
-    // note: if k_cur is not provided, it will not be stored in the memory
-    // note: the K cache is used as V (MLA-style attention)
+    // the cached K is also the V (MLA-style); a k_cur that is nullptr is not stored, v_cur only gives the V width
     ggml_tensor * build_attn(
             llm_graph_input_attn_k_iswa * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
-            ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens] optional
-            ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens] optional
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
             ggml_tensor * kq_b,
-            ggml_tensor * sinks, // [n_head_q]
-            ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
+            ggml_tensor * sinks,
+            ggml_tensor * v_mla,
                   float   kq_scale,
                     int   il) const;
 
@@ -1481,12 +1269,12 @@ struct llm_graph_context {
             llm_graph_input_attn_cross * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
-            ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
-            ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
             ggml_tensor * kq_b,
-            ggml_tensor * sinks, // [n_head_q]
-            ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
+            ggml_tensor * sinks,
+            ggml_tensor * v_mla,
                   float   kq_scale,
                     int   il) const;
 
@@ -1494,12 +1282,7 @@ struct llm_graph_context {
     // recurrent
     //
 
-    // TODO: move this implementation to llama_memory_recurrent.
-    //       this is analogous to llama_kv_cache::cpy_k / cpy_v
-    //       when moving, avoid passing `ggml_cgraph` - only pass `ggml_context`. would likely need to split the
-    //         implementation in 2 separate methods. the goal is to avoid calling `ggml_build_forward_expand` in
-    //         `llama_memory_recurrent`
-    // note: same rules as the build_rs overload below (readers before the store, one call per state tensor per graph)
+    // same rules as the build_rs overload below
     ggml_tensor * build_rs(
             ggml_tensor * s,
             ggml_tensor * state_copy,
@@ -1516,9 +1299,9 @@ struct llm_graph_context {
 
     llm_graph_input_rs * build_rs_inp() const;
 
-    // the returned states can be a view of the cache, so callers must follow 2 rules:
-    // - expand every reader of the returned tensor before the store into s (the rwkv token shift gets this only from the expand order)
-    // - call it once per state tensor per graph: a second call would gather rows that the first already moved into [head, head + n_seqs)
+    // the returned states may be a view of the cache, so:
+    // - every reader of them has to be expanded before the store into s
+    // - call it once per state tensor per graph: a second call gathers rows the first one already moved
     ggml_tensor * build_rs(
             llm_graph_input_rs * inp,
             ggml_tensor * s,
@@ -1527,8 +1310,8 @@ struct llm_graph_context {
             const llm_graph_get_rows_fn & get_state_rows = nullptr,
                    bool   gathered = false) const; // gathered: always read a copy, never the cache
 
-    // store the conv history of the ubatch cells, the last n_cols columns of conv_x {n_cols + n_seq_tokens, channels, n_seqs},
-    // at byte offset offs of each row of s, and with n_rs_seq > 0 once per rollback slot of this ubatch
+    // stores the last n_cols columns of conv_x {n_cols + n_seq_tokens, channels, n_seqs} at byte offset offs
+    // of each row of s, and with n_rs_seq > 0 once per rollback slot of this ubatch
     void build_conv_state_store(
             llm_graph_input_rs * inp,
             ggml_tensor * s,
@@ -1545,6 +1328,7 @@ struct llm_graph_context {
              ggml_tensor * token_shift,
       const llama_ubatch & ubatch,
                      int   il) const;
+
     //
     // hybrid
     //
@@ -1554,7 +1338,7 @@ struct llm_graph_context {
 
     llm_graph_input_mem_hybrid_iswa * build_inp_mem_hybrid_iswa() const;
 
-    // extent, extent_swa: the distance that the bias tables of the full and the SWA layers stop at
+    // extent, extent_swa: the distance where the bias tables of the full and of the SWA layers end
     llm_graph_input_mem_hybrid_iswa_rel * build_inp_mem_hybrid_iswa_rel(
             uint32_t extent,
             uint32_t extent_swa) const;
@@ -1563,16 +1347,16 @@ struct llm_graph_context {
             llm_graph_input_mem_hybrid_iswa_rel * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
-            ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
-            ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
-            ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
+            ggml_tensor * q_cur,
+            ggml_tensor * k_cur,
+            ggml_tensor * v_cur,
             ggml_tensor * bias_table, // [n_bins, n_head_q, n_tokens]
-            ggml_tensor * sinks, // [n_head_q]
+            ggml_tensor * sinks,
                   float   kq_scale,
                     int   il) const;
 
     //
-    // pooling
+    // outputs
     //
 
     void build_pooling(
@@ -1582,27 +1366,16 @@ struct llm_graph_context {
             ggml_tensor * cls_out_b,
             ggml_tensor * cls_norm) const;
 
-    //
-    // logits
-    //
-
     void build_logits() const;
 
-    //
-    // sampling (backend sampling)
-    //
-
+    // backend sampling
     void build_sampling() const;
 
-    // write enabled layer inputs into layer_inp_dev at their batch rows
+    // writes the enabled layer inputs into layer_inp_dev at their batch rows
     void build_layer_inp_dev() const;
 
-    // write the unmasked h_nextn rows into h_nextn_dev at their batch rows
+    // writes the unmasked h_nextn rows into h_nextn_dev at their batch rows
     void build_h_nextn_dev() const;
-
-    //
-    // dense (out)
-    //
 
     void build_dense_out(
             ggml_tensor * dense_2,
@@ -1610,5 +1383,5 @@ struct llm_graph_context {
             ggml_tensor * dense_3) const;
 };
 
-// TODO: better name
+// T5 relative position bucket of key position x seen from query position y
 int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t n_buckets, bool bidirectional);

@@ -38,15 +38,6 @@
 #include <TargetConditionals.h>
 #endif
 
-#ifdef _WIN32
-#    define llama_mmap_ftell _ftelli64
-#    define llama_mmap_fseek _fseeki64
-#else
-#    define llama_mmap_ftell ftello
-#    define llama_mmap_fseek fseeko
-#endif
-
-// TODO: consider moving to llama-impl.h if needed in more places
 #if defined(_WIN32)
 static std::string llama_format_win_err(DWORD err) {
     LPSTR buf;
@@ -61,11 +52,8 @@ static std::string llama_format_win_err(DWORD err) {
 }
 #endif
 
-// llama_file
-
 struct llama_file::impl {
 #if defined(_WIN32)
-    // Keep the buffered handle as the logical cursor; the direct handle only issues aligned I/O.
     HANDLE fp_win32        = INVALID_HANDLE_VALUE;
     HANDLE fp_win32_direct = INVALID_HANDLE_VALUE;
 
@@ -136,13 +124,11 @@ struct llama_file::impl {
             error = ERROR_NOT_SUPPORTED;
             return false;
 #endif
-            // Required for bit-mask rounding and aligned allocation schemes.
             if (alignment <= 1 || (alignment & (alignment - 1)) != 0) {
                 error = ERROR_NOT_SUPPORTED;
                 return false;
             }
 
-            // ReOpenFile creates a distinct handle; explicitly start direct I/O at offset 0.
             LARGE_INTEGER zero{};
             if (!SetFilePointerEx(fp_win32_direct, zero, nullptr, FILE_BEGIN)) {
                 error = GetLastError();
@@ -400,11 +386,19 @@ struct llama_file::impl {
     }
     std::string fname;
 #else
+    int fd = -1; // open while the file is read with direct I/O, and then fp is not
+    std::string fname;
+
     impl(const char * fname, const char * mode, [[maybe_unused]] const bool use_direct_io = false) : fname(fname) {
 #ifdef __linux__
-        // Try unbuffered I/O for read only
         if (use_direct_io && std::strcmp(mode, "rb") == 0) {
-            if (init_fd()) {
+            fd = open(fname, O_RDONLY | O_DIRECT);
+            if (fd != -1) {
+                struct stat st{};
+                fstat(fd, &st);
+                size      = st.st_size;
+                alignment = st.st_blksize;
+                seek(0, SEEK_SET);
                 LLAMA_LOG_INFO("%s: file '%s' opened with direct I/O (alignment: %zu bytes)\n",
                                __func__, fname, alignment);
                 return;
@@ -413,72 +407,56 @@ struct llama_file::impl {
                            fname, strerror(errno));
         }
 #endif
-        init_fp(mode);
+        open_buffered(mode);
     }
 
-#ifdef __linux__
-    bool init_fd() {
-        fd = open(fname.c_str(), O_RDONLY | O_DIRECT);
+    impl(FILE * file) : fname("(file*)"), fp(file), owns_fp(false) {
+        measure();
+    }
 
+    ~impl() {
         if (fd != -1) {
-            struct stat file_stats{};
-            fstat(fd, &file_stats);
-
-            size = file_stats.st_size;
-            alignment = file_stats.st_blksize;
-
-            off_t ret = lseek(fd, 0, SEEK_SET);
-            if (ret == -1) {
-                throw std::runtime_error(format("seek error: %s", strerror(errno)));
-            }
-            return true;
+            close(fd);
+        } else if (fp && owns_fp) {
+            std::fclose(fp);
         }
-        return false;
     }
-#endif
 
-    void init_fp(const char * mode) {
+    void open_buffered(const char * mode) {
         fp = ggml_fopen(fname.c_str(), mode);
-        if (fp == NULL) {
+        if (!fp) {
             throw std::runtime_error(format("failed to open %s: %s", fname.c_str(), strerror(errno)));
         }
+        measure();
+    }
+
+    void measure() {
         seek(0, SEEK_END);
         size = tell();
         seek(0, SEEK_SET);
     }
 
-    impl(FILE * file) : fname("(file*)"), owns_fp(false) {
-        fp = file;
-        seek(0, SEEK_END);
-        size = tell();
-        seek(0, SEEK_SET);
+    // gives up direct I/O and continues with a buffered stream at the same offset
+    void use_buffered_io(const char * caller, int error) {
+        LLAMA_LOG_WARN("%s: file '%s' falling back to buffered I/O due to %s\n", caller, fname.c_str(), strerror(error));
+        const size_t offset = tell();
+        close(fd);
+        fd = -1;
+        alignment = 1;
+        open_buffered("rb");
+        seek(offset, SEEK_SET);
     }
 
     size_t tell() const {
-        if (fd == -1) {
-            off_t ret = llama_mmap_ftell(fp);
-            if (ret == -1) {
-                throw std::runtime_error(format("ftell error: %s", strerror(errno)));
-            }
-
-            return (size_t) ret;
-        }
-
-        off_t pos = lseek(fd, 0, SEEK_CUR);
+        const off_t pos = fd == -1 ? ftello(fp) : lseek(fd, 0, SEEK_CUR);
         if (pos == -1) {
-            throw std::runtime_error(format("lseek error: %s", strerror(errno)));
+            throw std::runtime_error(format(fd == -1 ? "ftell error: %s" : "lseek error: %s", strerror(errno)));
         }
         return (size_t) pos;
     }
 
     void seek(size_t offset, int whence) const {
-        off_t ret = 0;
-        if (fd == -1) {
-            ret = llama_mmap_fseek(fp, offset, whence);
-        } else {
-            ret = lseek(fd, offset, whence);
-        }
-        if (ret == -1) {
+        if ((fd == -1 ? fseeko(fp, offset, whence) : lseek(fd, offset, whence)) == -1) {
             throw std::runtime_error(format("seek error: %s", strerror(errno)));
         }
     }
@@ -489,94 +467,69 @@ struct llama_file::impl {
         }
         errno = 0;
         if (fd == -1) {
-            const size_t read_offset = tell();
-            const size_t to_read = std::min(len, size - read_offset);
-
-            std::size_t ret = std::fread(ptr, to_read, 1, fp);
+            // a read that runs past the end of the file stops there
+            len = std::min(len, size - tell());
+            const size_t n_read = std::fread(ptr, len, 1, fp);
             if (ferror(fp)) {
                 throw std::runtime_error(format("read error: %s", strerror(errno)));
             }
-            if (to_read > 0 && ret != 1) {
+            if (len > 0 && n_read != 1) {
                 throw std::runtime_error("unexpectedly reached end of file");
             }
-        } else {
-            size_t bytes_read = 0;
-            while (bytes_read < len) {
-                const size_t to_read = len - bytes_read;
-                ssize_t ret = ::read(fd, reinterpret_cast<char *>(ptr) + bytes_read, to_read);
+            return;
+        }
 
-                if (ret == -1) {
-                    if (errno == EINTR) {
-                        continue;
-                    }
-                    if (errno == EFAULT || errno == EINVAL || errno == EIO) {
-                        LLAMA_LOG_WARN("%s: file '%s' falling back to buffered I/O due to %s\n",
-                                       __func__, fname.c_str(), strerror(errno));
-                        const size_t read_offset = tell();
-                        close(fd);
-                        fd = -1;
-                        alignment = 1;
-                        init_fp("rb");
-                        seek(read_offset, SEEK_SET);
-                        read_raw_unsafe(static_cast<char *>(ptr) + bytes_read, to_read);
-                        return;
-                    }
-                    throw std::runtime_error(format("read error: %s", strerror(errno)));
-                }
-                if (ret == 0) {
-                    off_t pos = lseek(fd, 0, SEEK_CUR);
-                    if (pos != -1 && (size_t) pos == size) {
-                        std::memset(reinterpret_cast<char *>(ptr) + bytes_read, 0, len - bytes_read);
-                        return;
-                    }
+        char * dst = static_cast<char *>(ptr);
+        while (len > 0) {
+            const ssize_t n_read = ::read(fd, dst, len);
+            if (n_read > 0) {
+                dst += n_read;
+                len -= n_read;
+            } else if (n_read == 0) {
+                // an aligned read ends in the last block of the file: what lies beyond its end reads as zeros
+                if ((size_t) lseek(fd, 0, SEEK_CUR) != size) {
                     throw std::runtime_error("unexpectedly reached end of file");
                 }
-
-                bytes_read += (size_t) ret;
+                std::memset(dst, 0, len);
+                return;
+            } else if (errno == EFAULT || errno == EINVAL || errno == EIO) {
+                use_buffered_io(__func__, errno);
+                read_raw_unsafe(dst, len);
+                return;
+            } else if (errno != EINTR) {
+                throw std::runtime_error(format("read error: %s", strerror(errno)));
             }
         }
     }
 
+    // reads len bytes at any offset through an aligned buffer of at most LLAMA_DIRECT_IO_BUFFER_SIZE bytes
     void read_aligned_chunk(void * dest, size_t len) {
-        size_t offset = tell();
-        off_t aligned_offset = offset & ~(alignment - 1);
-        off_t offset_from_alignment = offset - aligned_offset;
-        size_t bytes_to_read = (offset_from_alignment + len + alignment - 1) & ~(alignment - 1);
+        const size_t offset = tell();
+        size_t       skip   = offset & (alignment - 1);
+        const size_t n_read = (skip + len + alignment - 1) & ~(alignment - 1);
+        const size_t n_buf  = std::min<size_t>(n_read, LLAMA_DIRECT_IO_BUFFER_SIZE);
 
-        // stage through a bounded buffer, so that a large tensor is not held in memory twice while it loads
-        const size_t buffer_size = std::min<size_t>(bytes_to_read, LLAMA_DIRECT_IO_BUFFER_SIZE);
-
-        void * raw_buffer = nullptr;
-        int ret = posix_memalign(&raw_buffer, alignment, buffer_size);
-        if (ret != 0) {
-            LLAMA_LOG_WARN("%s: file '%s' falling back to buffered I/O due to %s\n",
-                           __func__, fname.c_str(), strerror(ret));
-            close(fd);
-            fd = -1;
-            alignment = 1;
-            init_fp("rb");
-            seek(offset, SEEK_SET);
+        void * aligned = nullptr;
+        if (const int error = posix_memalign(&aligned, alignment, n_buf)) {
+            use_buffered_io(__func__, error);
             read_raw_unsafe(dest, len);
             return;
         }
+        const std::unique_ptr<void, void (*)(void *)> buf(aligned, free);
 
-        struct aligned_buffer_deleter {
-            void operator()(void * p) const { free(p); }
-        };
-        std::unique_ptr<void, aligned_buffer_deleter> buffer(raw_buffer);
+        seek(offset - skip, SEEK_SET);
 
-        seek(aligned_offset, SEEK_SET);
+        char * dst    = static_cast<char *>(dest);
+        size_t n_left = len;
+        for (size_t done = 0; done < n_read; ) {
+            const size_t n = std::min(n_buf, n_read - done);
+            read_raw_unsafe(buf.get(), n);
 
-        size_t skip   = offset_from_alignment;
-        size_t copied = 0;
-        for (size_t done = 0; done < bytes_to_read; ) {
-            const size_t n = std::min(buffer_size, bytes_to_read - done);
-            read_raw_unsafe(buffer.get(), n);
+            const size_t n_copy = std::min(n - skip, n_left);
+            memcpy(dst, static_cast<char *>(buf.get()) + skip, n_copy);
 
-            const size_t count = std::min(n - skip, len - copied);
-            memcpy(reinterpret_cast<char *>(dest) + copied, reinterpret_cast<char *>(buffer.get()) + skip, count);
-
-            copied += count;
+            dst    += n_copy;
+            n_left -= n_copy;
             skip    = 0;
             done   += n;
         }
@@ -593,9 +546,9 @@ struct llama_file::impl {
     }
 
     uint32_t read_u32() {
-        uint32_t ret;
-        read_raw(&ret, sizeof(ret));
-        return ret;
+        uint32_t val;
+        read_raw(&val, sizeof(val));
+        return val;
     }
 
     void write_raw(const void * ptr, size_t len) const {
@@ -603,8 +556,7 @@ struct llama_file::impl {
             return;
         }
         errno = 0;
-        size_t ret = std::fwrite(ptr, len, 1, fp);
-        if (ret != 1) {
+        if (std::fwrite(ptr, len, 1, fp) != 1) {
             throw std::runtime_error(format("write error: %s", strerror(errno)));
         }
     }
@@ -616,16 +568,6 @@ struct llama_file::impl {
     bool has_direct_io() const {
         return fd != -1 && alignment > 1;
     }
-
-    ~impl() {
-        if (fd != -1) {
-            close(fd);
-        } else if (fp && owns_fp) {
-            std::fclose(fp);
-        }
-    }
-    int fd = -1;
-    std::string fname;
 #endif
 
     size_t read_alignment() const {
@@ -668,143 +610,116 @@ int llama_file::file_id() const {
 }
 
 void llama_file::seek(size_t offset, int whence) const { pimpl->seek(offset, whence); }
+
 void llama_file::read_raw(void * ptr, size_t len) { pimpl->read_raw(ptr, len); }
 void llama_file::read_raw_unsafe(void * ptr, size_t len) { pimpl->read_raw_unsafe(ptr, len); }
-
+void llama_file::read_aligned_chunk(void * dest, size_t size) { pimpl->read_aligned_chunk(dest, size); }
 uint32_t llama_file::read_u32() { return pimpl->read_u32(); }
 
 void llama_file::write_raw(const void * ptr, size_t len) const { pimpl->write_raw(ptr, len); }
 void llama_file::write_u32(uint32_t val) const { pimpl->write_u32(val); }
 
-// llama_mmap
-
 #if defined(_POSIX_MAPPED_FILES) || defined(_WIN32)
-// merge `ranges` and return their complement within [0, limit)
+// the parts of [0, limit) that no range covers
 static llama_mmap::ranges ranges_complement(llama_mmap::ranges ranges, size_t limit) {
-    llama_mmap::ranges res;
     std::sort(ranges.begin(), ranges.end());
 
-    size_t pos = 0;
-    for (const auto & range : ranges) {
-        const size_t beg = std::min(range.first,  limit);
-        const size_t end = std::min(range.second, limit);
-        if (beg > pos) {
-            res.emplace_back(pos, beg);
+    llama_mmap::ranges gaps;
+    size_t covered = 0;
+    for (const auto & [first, last] : ranges) {
+        if (first >= limit) {
+            break;
         }
-        pos = std::max(pos, end);
+        if (first > covered) {
+            gaps.emplace_back(covered, first);
+        }
+        covered = std::max(covered, std::min(last, limit));
     }
-    if (pos < limit) {
-        res.emplace_back(pos, limit);
+    if (covered < limit) {
+        gaps.emplace_back(covered, limit);
     }
-
-    return res;
+    return gaps;
 }
 #endif
 
 struct llama_mmap::impl {
 #ifdef _POSIX_MAPPED_FILES
-    std::vector<std::pair<size_t, size_t>> mapped_fragments;
+    llama_mmap::ranges mapped; // what unmap_fragment() has left of the mapping
 
     impl(struct llama_file * file, size_t prefetch, bool numa, const llama_mmap::ranges & lazy_ranges) {
         size = file->size();
-        int fd = file->file_id();
+        const int fd = file->file_id();
         int flags = MAP_SHARED;
-        if (numa) { prefetch = 0; }
+        if (numa) {
+            prefetch = 0;
+        }
 #ifdef __linux__
         if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
             LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
                     strerror(errno));
         }
-        // MAP_POPULATE would fault in the lazy ranges too
-        if (prefetch && lazy_ranges.empty()) { flags |= MAP_POPULATE; }
+        // populating the mapping would read the lazy ranges as well
+        if (prefetch && lazy_ranges.empty()) {
+            flags |= MAP_POPULATE;
+        }
 #endif
-        addr = mmap(NULL, file->size(), PROT_READ, flags, fd, 0);
+        addr = mmap(NULL, size, PROT_READ, flags, fd, 0);
         if (addr == MAP_FAILED) {
             throw std::runtime_error(format("mmap failed: %s", strerror(errno)));
         }
 
-        // page-aligned madvise over [beg, end), clamped to the file
-        auto advise = [&](size_t beg, size_t end, int advice, const char * name) {
-            const size_t page_size = sysconf(_SC_PAGESIZE);
-            beg = beg & ~(page_size - 1);
-            end = std::min((end + page_size - 1) & ~(page_size - 1), file->size());
-            if (beg >= end) {
-                return;
-            }
-            if (posix_madvise((char *) addr + beg, end - beg, advice)) {
-                LLAMA_LOG_WARN("warning: posix_madvise(.., %s) failed: %s\n", name, strerror(errno));
+        const size_t page_mask = ~((size_t) sysconf(_SC_PAGESIZE) - 1);
+        // advises the pages that [first, last) touches
+        auto advise = [&](size_t first, size_t last, int advice, const char * advice_name) {
+            first &= page_mask;
+            last   = std::min((last + ~page_mask) & page_mask, size);
+            if (first < last && posix_madvise((char *) addr + first, last - first, advice)) {
+                LLAMA_LOG_WARN("warning: posix_madvise(.., %s) failed: %s\n", advice_name, strerror(errno));
             }
         };
 
         if (prefetch > 0) {
-            for (const auto & range : ranges_complement(lazy_ranges, std::min(file->size(), prefetch))) {
-                advise(range.first, range.second, POSIX_MADV_WILLNEED, "POSIX_MADV_WILLNEED");
+            for (const auto & [first, last] : ranges_complement(lazy_ranges, std::min(size, prefetch))) {
+                advise(first, last, POSIX_MADV_WILLNEED, "POSIX_MADV_WILLNEED");
             }
         }
-        for (const auto & range : lazy_ranges) {
-            advise(range.first, range.second, POSIX_MADV_RANDOM, "POSIX_MADV_RANDOM");
+        for (const auto & [first, last] : lazy_ranges) {
+            advise(first, last, POSIX_MADV_RANDOM, "POSIX_MADV_RANDOM");
         }
         if (numa) {
-            if (posix_madvise(addr, file->size(), POSIX_MADV_RANDOM)) {
-                LLAMA_LOG_WARN("warning: posix_madvise(.., POSIX_MADV_RANDOM) failed: %s\n",
-                        strerror(errno));
-            }
+            advise(0, size, POSIX_MADV_RANDOM, "POSIX_MADV_RANDOM");
         }
 
-        mapped_fragments.emplace_back(0, file->size());
-    }
-
-    static void align_range(size_t * first, size_t * last, size_t page_size) {
-        size_t offset_in_page = *first & (page_size - 1);
-        size_t offset_to_page = offset_in_page == 0 ? 0 : page_size - offset_in_page;
-        *first += offset_to_page;
-
-        *last = *last & ~(page_size - 1);
-
-        if (*last <= *first) {
-            *last = *first;
-        }
+        mapped.emplace_back(0, size);
     }
 
     void unmap_fragment(size_t first, size_t last) {
-        int page_size = sysconf(_SC_PAGESIZE);
-        align_range(&first, &last, page_size);
-        size_t len = last - first;
-
-        if (len == 0) {
+        const size_t page_size = sysconf(_SC_PAGESIZE);
+        first = (first + page_size - 1) & ~(page_size - 1);
+        last  = last & ~(page_size - 1);
+        if (last <= first) {
             return;
         }
 
-        GGML_ASSERT(first % page_size == 0);
-        GGML_ASSERT(last % page_size == 0);
-        GGML_ASSERT(last > first);
-
-        void * next_page_start = (uint8_t *) addr + first;
-
-        if (munmap(next_page_start, len)) {
+        if (munmap((char *) addr + first, last - first)) {
             LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
         }
 
-        std::vector<std::pair<size_t, size_t>> new_mapped_fragments;
-        for (const auto & frag : mapped_fragments) {
-            if (frag.first < first && frag.second > last) {
-                new_mapped_fragments.emplace_back(frag.first, first);
-                new_mapped_fragments.emplace_back(last, frag.second);
-            } else if (frag.first < first && frag.second > first) {
-                new_mapped_fragments.emplace_back(frag.first, first);
-            } else if (frag.first < last && frag.second > last) {
-                new_mapped_fragments.emplace_back(last, frag.second);
-            } else if (frag.first >= first && frag.second <= last) {
-            } else {
-                new_mapped_fragments.push_back(frag);
+        llama_mmap::ranges kept;
+        for (const auto & [beg, end] : mapped) {
+            if (beg < std::min(end, first)) {
+                kept.emplace_back(beg, std::min(end, first));
+            }
+            if (std::max(beg, last) < end) {
+                kept.emplace_back(std::max(beg, last), end);
             }
         }
-        mapped_fragments = std::move(new_mapped_fragments);
+        mapped = std::move(kept);
     }
 
     ~impl() {
-        for (const auto & frag : mapped_fragments) {
-            if (munmap((char *) addr + frag.first, frag.second - frag.first)) {
+        for (const auto & [beg, end] : mapped) {
+            if (munmap((char *) addr + beg, end - beg)) {
                 LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
             }
         }
@@ -917,16 +832,14 @@ const bool llama_mmap::SUPPORTED  = true;
 const bool llama_mmap::SUPPORTED  = false;
 #endif
 
-// llama_mlock
-
 struct llama_mlock::impl {
 #ifdef _POSIX_MEMLOCK_RANGE
     static size_t lock_granularity() {
         return (size_t) sysconf(_SC_PAGESIZE);
     }
 
-    bool raw_lock(const void * addr, size_t size) const {
-        if (!mlock(addr, size)) {
+    bool raw_lock(const void * ptr, size_t len) const {
+        if (mlock(ptr, len) == 0) {
             return true;
         }
 
@@ -939,31 +852,21 @@ struct llama_mlock::impl {
         "Try increasing RLIMIT_MEMLOCK ('ulimit -l' as root).\n"
 #endif
 
-        char* errmsg = std::strerror(errno);
-        bool suggest = (errno == ENOMEM);
+        const char * reason = std::strerror(errno);
+        // the suggestion only helps where the limit is what stopped the lock and can still be raised
+        bool suggest = errno == ENOMEM;
 #if defined(TARGET_OS_VISION) || defined(TARGET_OS_TV) || defined(_AIX) || defined(__HAIKU__)
-        // visionOS/tvOS/Haiku don't support RLIMIT_MEMLOCK
-        // Skip resource limit checks on these platforms
         suggest = false;
 #else
-        struct rlimit lock_limit;
-        if (suggest && getrlimit(RLIMIT_MEMLOCK, &lock_limit)) {
-            suggest = false;
-        }
-        if (suggest && ((uint64_t)lock_limit.rlim_max > (uint64_t)lock_limit.rlim_cur + size)) {
+        struct rlimit limit;
+        if (suggest && (getrlimit(RLIMIT_MEMLOCK, &limit) || (uint64_t) limit.rlim_max > (uint64_t) limit.rlim_cur + len)) {
             suggest = false;
         }
 #endif
 
         LLAMA_LOG_WARN("warning: failed to mlock %zu-byte buffer (after previously locking %zu bytes): %s\n%s",
-                size, this->size, errmsg, suggest ? MLOCK_SUGGESTION : "");
+                len, size, reason, suggest ? MLOCK_SUGGESTION : "");
         return false;
-    }
-
-    static void raw_unlock(void * addr, size_t size) {
-        if (munlock(addr, size)) {
-            LLAMA_LOG_WARN("warning: failed to munlock buffer: %s\n", std::strerror(errno));
-        }
     }
 #elif defined(_WIN32)
     static size_t lock_granularity() {
@@ -1019,8 +922,6 @@ struct llama_mlock::impl {
     static void raw_unlock(const void * addr, size_t len) {}
 #endif
 
-    impl() : addr(NULL), size(0), failed_already(false) {}
-
     void init(void * ptr) {
         GGML_ASSERT(addr == NULL && size == 0);
         addr = ptr;
@@ -1031,21 +932,22 @@ struct llama_mlock::impl {
         if (failed_already) {
             return;
         }
-        size_t granularity = lock_granularity();
+        const size_t granularity = lock_granularity();
         target_size = (target_size + granularity - 1) & ~(granularity - 1);
-        if (target_size > size) {
-            if (raw_lock((uint8_t *) addr + size, target_size - size)) {
-                size = target_size;
-            } else {
-                failed_already = true;
-            }
+        if (target_size <= size) {
+            return;
+        }
+        if (raw_lock((uint8_t *) addr + size, target_size - size)) {
+            size = target_size;
+        } else {
+            failed_already = true;
         }
     }
 
-    void * addr;
-    size_t size;
+    void * addr = NULL;
+    size_t size = 0; // bytes locked so far
 
-    bool failed_already;
+    bool failed_already = false;
 };
 
 llama_mlock::llama_mlock() : pimpl(std::make_unique<impl>()) {}
@@ -1085,35 +987,28 @@ void llama_prefetch(llama_memory_ranges mr) {
         return;
     }
 
-    const size_t page = (size_t) page_size;
+    // mr becomes its page-aligned ranges in address order, with those that overlap or touch joined
     std::sort(mr.begin(), mr.end(), [](const llama_memory_range & a, const llama_memory_range & b) {
         return (uintptr_t) a.addr < (uintptr_t) b.addr;
     });
-
-    uintptr_t begin = 0, end = 0;
-    size_t n_ranges = 0;
+    const uintptr_t page = page_size;
+    size_t n_merged = 0;
     for (const auto & range : mr) {
         if (!range.addr || range.size == 0) {
             continue;
         }
-        const uintptr_t pointer = (uintptr_t) range.addr;
-        const uintptr_t first = pointer / page * page;
-        const uintptr_t last = (pointer + range.size + page - 1) / page * page;
-        if (end && first > end) {
-            mr[n_ranges++] = { (const void *) begin, end - begin };
-            end = 0;
+        const uintptr_t first = (uintptr_t) range.addr / page * page;
+        const uintptr_t last  = ((uintptr_t) range.addr + range.size + page - 1) / page * page;
+
+        llama_memory_range * prev = n_merged > 0 ? &mr[n_merged - 1] : nullptr;
+        if (prev && first <= (uintptr_t) prev->addr + prev->size) {
+            prev->size = std::max<size_t>(prev->size, last - (uintptr_t) prev->addr);
+        } else {
+            mr[n_merged++] = { (const void *) first, last - first };
         }
-        if (!end) {
-            begin = first;
-        }
-        end = std::max(end, last);
     }
-    if (end) {
-        mr[n_ranges++] = { (const void *) begin, end - begin };
-    }
-    mr.resize(n_ranges);
+    mr.resize(n_merged);
 #if defined(_WIN32)
-    // prefetch the merged ranges in one call, so the reads can be issued concurrently
     std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
     entries.reserve(mr.size());
     for (const auto & range : mr) {
@@ -1125,7 +1020,6 @@ void llama_prefetch(llama_memory_ranges mr) {
     }
 #else
     for (const auto & range : mr) {
-        // TODO: in a follow-up, use posix_madvise(.., POSIX_MADV_WILLNEED) to match the rest of this file
         if (madvise(const_cast<void *>(range.addr), range.size, MADV_WILLNEED) != 0) {
             LLAMA_LOG_WARN("llama_prefetch: madvise(MADV_WILLNEED) failed: %s\n", strerror(errno));
             return;

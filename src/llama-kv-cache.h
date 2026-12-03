@@ -2,6 +2,7 @@
 
 #include "llama-batch.h"
 #include "llama-graph.h"
+#include "llama-hparams.h"
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
@@ -13,12 +14,9 @@ struct llama_hparams;
 struct llama_model;
 struct llama_context;
 
-//
-// llama_kv_cache
-//
-
 class llama_kv_cache : public llama_memory_i {
 public:
+    // whole-stream buffer copies queued by seq_cp(), done by the next update
     struct stream_copy_info {
         bool empty() const {
             assert(ssrc.size() == sdst.size());
@@ -29,13 +27,11 @@ public:
         std::vector<uint32_t> sdst;
     };
 
-    // for each ubatch, create a slot_info that contains information about where the ubatch should be inserted in the
-    //   KV cells. for example, cell indices for each token, such that: token[i] -> goes to cells[idxs[i]]
+    // where a ubatch goes: token i of stream strm[s] is stored in cell idxs[s][i]
     struct slot_info {
-        // data for ggml_set_rows
         using idx_vec_t = std::vector<uint32_t>;
 
-        // number of streams: ns = s1 - s0 + 1
+        // range of the streams used
         uint32_t s0;
         uint32_t s1;
 
@@ -54,6 +50,7 @@ public:
             idxs.resize(n);
         }
 
+        // cells per stream
         size_t size() const {
             GGML_ASSERT(idxs.size() == strm.size());
             GGML_ASSERT(!idxs.empty());
@@ -73,7 +70,7 @@ public:
             idxs.clear();
         }
 
-        // check if indices are contiguous starting from head()
+        // single stream whose cells are head(), head() + 1, ...
         bool is_contiguous() const {
             if (idxs.empty() || idxs[0].empty()) {
                 return true;
@@ -81,9 +78,8 @@ public:
             if (idxs.size() > 1) {
                 return false;
             }
-            const uint32_t h = idxs[0][0];
-            for (size_t i = 0; i < idxs[0].size(); ++i) {
-                if (idxs[0][i] != h + i) {
+            for (size_t i = 1; i < idxs[0].size(); ++i) {
+                if (idxs[0][i] != idxs[0][0] + i) {
                     return false;
                 }
             }
@@ -93,9 +89,6 @@ public:
 
     using slot_info_vec_t = std::vector<slot_info>;
 
-    // TODO: refactor the memory instances to not depend on `llama_model`
-    //       instead pass all necessary info (e.g. hparams, dev layers, arch, etc.) directly
-    //       likely through `struct llama_memory_params`
     llama_kv_cache(
             const llama_model & model,
                          bool   no_alloc,
@@ -109,14 +102,12 @@ public:
                      uint32_t   n_seq_max,
                      uint32_t   n_swa,
                llama_swa_type   swa_type,
-               llama_memory_t   mem_other,
+               llama_memory_t   mem_other, // a llama_kv_cache whose cells (and, through share, layers) this one uses
         const layer_filter_cb & filter,
         const  layer_reuse_cb & reuse,
         const  layer_share_cb & share,
-        // a model can hold more than one cache, so the tensor names have to stay unique
-                 const char *   name_tag = "",
-        // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                 const char *   name_tag = "",    // keeps the tensor names of several caches of one model apart
+                       bool   is_indexer = false); // the keys are rotated with the indexer RoPE parameters
 
     ~llama_kv_cache() = default;
 
@@ -148,36 +139,33 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
-    // state write/load
-
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
     //
-    // llama_kv_cache specific API
+    // llama_kv_cache
     //
 
-    uint32_t get_size()     const;
+    uint32_t get_size()      const;
     uint32_t get_n_seq_max() const;
-    uint32_t get_n_stream() const;
+    uint32_t get_n_stream()  const;
 
     bool get_has_shift() const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
 
+    // model layer ids of the cache layers
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
-    // The stream holding seq_id's cells.
     uint32_t get_stream(llama_seq_id seq_id) const;
 
-    // state_read, plus the cells the restored tokens were placed in
-    // a cache that mirrors another one (the qwen4exp indexer) must not search for its own cells: two searches agree only by luck
-    //   sinfos_out: if set, filled with the layout used; a stream with no cells leaves an empty entry
-    //   sinfos_in : if set, the layout to use instead of searching. one entry per stream, cell count must match the blob
+    // state_read() that reports or is given the cells of the restored tokens, for a cache that mirrors another one
+    //   sinfos_out: receives the layout used, one entry per stream, empty for a stream without cells
+    //   sinfos_in : the layout to use instead of a search, one entry per stream with as many cells as the state holds
     void state_read_sinfo(
             llama_io_read_i & io,
                llama_seq_id   seq_id,
@@ -185,60 +173,57 @@ public:
             slot_info_vec_t * sinfos_out,
       const slot_info_vec_t * sinfos_in);
 
-    // undo a state_read() of seq_id (-1 for the whole cache) that another memory module failed to complete
+    // takes back a state_read() of seq_id (-1: the whole cache) that another memory could not complete
     void state_clear(llama_seq_id seq_id);
 
     //
-    // graph_build API
+    // graph building
     //
 
+    // number of cells to attend, padded so that graphs can be reused
     uint32_t get_n_kv(const slot_info & sinfo) const;
 
-    // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
-    // the ubatch splits into n_slices groups of tokens with one sequence each
-    // if it cannot (f.ex. interleaved or coupled sequences), it is a single slice over the cells of all its sequences
-    // TODO: allow slices with coupled sequences
+    // Number of token groups of the ubatch with one sequence each, which attend only the cells of their sequence
+    // (see ggml_flash_attn_ext_rows); 1 when the ubatch does not split that way.
     static uint32_t get_n_kv_slices(const llama_ubatch & ubatch);
 
-    // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
+    // padded length of the longest cell list of the slices, 0 with several streams (no kv_rows)
     uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
 
-    // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
 
+    // nullptr unless the cache type needs a scale
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
 
-    // store k_cur and v_cur in the cache based on the provided head location
+    // k_cur, v_cur: [n_embd_head, n_head, n_tokens] with contiguous heads
     ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il, const slot_info & sinfo) const;
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const;
 
     //
-    // preparation API
+    // preparation
     //
 
-    // find places for the provided ubatches in the cache, returns the slot infos
-    // return empty vector on failure
+    // slots for all the ubatches in turn, empty if one does not fit; the cells are left as they were
     slot_info_vec_t prepare(const std::vector<llama_ubatch> & ubatches);
 
     bool update(llama_context * lctx, bool do_shift, const stream_copy_info & sc_info);
 
-    // find a slot of kv cells that can hold the ubatch
-    // if cont == true, then the slot must be continuous
-    // return empty slot_info on failure
+    // cont: the cells have to be consecutive. Empty result on failure.
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
 
-    // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
     void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
 
     //
-    // input API
+    // graph inputs
     //
 
+    // I64 [n_tokens]; the V indices of a transposed cache are [n_tokens*n_embd_v_gqa_max], one per element
     ggml_tensor * build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
     ggml_tensor * build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
 
+    // per model layer, nullptr without rotation
     std::vector<ggml_tensor *> get_k_rot() const;
     std::vector<ggml_tensor *> get_v_rot() const;
 
@@ -250,25 +235,22 @@ public:
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
 
-    // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
-    // the pools are rebuilt from the cells for every ubatch, so no sequence edit can leave them stale
-    //   pool_idxs [kpool, n_pool]          I32: member cells of each complete pool, cell 0 for an unused one
-    //   pool_pos  [n_pool*n_pos_per_embd]  I32: position of the first member, where the pooled key is rotated
-    //   pool_mask [n_pool, n_tokens]       F16: 0 for a pool of the token's sequence that ends before the token's own pool, else -inf
-    //   tail_idxs [kpool, n_tokens]        I32: cells of the token's own pool, the token's cell for the members it does not have yet
+    // Pools of kpool consecutive tokens of a sequence in position order, rebuilt from the cells (pooled indexer, hy_v4_flash).
+    //   pool_idxs [kpool, n_pool]          I32: cells of each complete pool, cell 0 for an unused pool
+    //   pool_pos  [n_pool*n_pos_per_embd]  I32: position of the first member
+    //   pool_mask [n_pool, n_tokens]       F16: 0 for the pools of the token's sequence before the token's own, else -inf
+    //   tail_idxs [kpool, n_tokens]        I32: cells of the token's own pool up to the token, then the token's cell
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, const slot_info & sinfo, uint32_t kpool, uint32_t n_kv) const;
+
+    // dst I32 [n_kv, n_tokens]: token pos - cell pos if in [0, extent), else extent
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
 
-    // true if llama_kv_cell_ext holds information that has to survive a state save/restore
+    // whether llama_kv_cell_ext is part of the saved state
     bool has_cell_ext() const;
 
-    // for every token of the ubatch, the ids of the n tokens that precede it in its sequence
-    // example for M-RoPE image case: tokens A B X X X C, where X is a 3-token image at pos 2 spanning positions 2..4:
-    //   tok: A B X X X C
-    //   pos: 0 1 2 2 2 5
-    //   prev, n=2: A -> [NULL, NULL], B -> [NULL, A], 3rd X -> [X, X], C -> [X, X]
-    // note: used by n-gram input embeddings
+    // res [n, n_tokens]: the n tokens before each token of the ubatch in its sequence, LLAMA_TOKEN_NULL where there is
+    // none. Call after apply_ubatch(). Tokens of an embedding or mixed ubatch are ordered as in the ubatch, not by position.
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
 private:
@@ -276,16 +258,15 @@ private:
     const llama_hparams & hparams;
 
     struct kv_layer {
-        // layer index in the model
-        // note: can be different from the layer index in the KV cache
-        uint32_t il;
+        uint32_t il; // model layer
 
         ggml_tensor * k;
-        ggml_tensor * v;
+        ggml_tensor * v; // nullptr with MLA
 
         ggml_tensor * k_scale;
         ggml_tensor * v_scale;
 
+        // 2D views of one stream
         std::vector<ggml_tensor *> k_stream;
         std::vector<ggml_tensor *> v_stream;
 
@@ -293,68 +274,59 @@ private:
         ggml_tensor * v_rot = nullptr;
     };
 
-    bool v_trans = true;  // the value tensor is transposed
+    // [from, to) cell ranges
+    using cell_ranges_t = std::vector<std::pair<uint32_t, uint32_t>>;
+
+    bool v_trans = true;
 
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
 
-    // SWA
     const uint32_t n_swa = 0;
 
     const bool is_indexer = false;
 
-    // env: LLAMA_ATTN_ROT_DISABLE
+    // size of the Hadamard rotation of the cached heads, 0 for none
     uint32_t n_rot_k = 0;
     uint32_t n_rot_v = 0;
 
-    // if all layers participating in the cache have constant head size, the value is stored here
-    // otherwise the value is -1
+    // head size of all cache layers, -1 if they differ
     int32_t n_embd_head_k_all = 0;
     int32_t n_embd_head_v_all = 0;
 
-    // pre-computed hadamard martrices
-    std::unordered_map<int64_t, std::vector<float>> attn_rot_hadamard;
-
-    // keep constants separate from mutable KV buffers
     llama_memory_bufs attn_rot_bufs;
 
-    void init_rotation(const char * name_tag);
+    int debug = 0; // env LLAMA_KV_CACHE_DEBUG
 
-    // env: LLAMA_KV_CACHE_DEBUG
-    int debug = 0;
+    const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE; // of this cache, not of the model
 
-    // this is the SWA type of the cache - not to be confused with the model SWA type
-    const llama_swa_type swa_type = LLAMA_SWA_TYPE_NONE;
-
-    // ggml contexts for the KV cache along with the allocated backend buffers:
     llama_memory_bufs ctxs_bufs;
 
-    // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
-    // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
+    // where find_slot() starts its search in each stream
     std::vector<uint32_t> v_heads;
 
-    // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;
 
-    std::shared_ptr<llama_kv_cells_vec> v_cells_impl;
+    std::shared_ptr<llama_kv_cells_vec> v_cells_impl; // of `other` when there is one
 
     llama_kv_cells_vec & v_cells;
 
-    // maps from a sequence id to a stream id
     std::vector<uint32_t> seq_to_stream;
 
-    // pending stream copies that will be applied during the next update
     stream_copy_info sc_info;
 
     std::vector<kv_layer> layers;
 
-    // model layer id -> KV cache layer id
+    // model layer -> index in layers
     std::unordered_map<int32_t, int32_t> map_layer_ids;
 
-    size_t total_size() const;
+    void init_rotation(const char * name_tag);
 
-    size_t size_k_bytes() const;
-    size_t size_v_bytes() const;
+    // lowers the search head of a stream to a cell that became free
+    void head_lower(uint32_t strm, uint32_t freed);
+
+    // cells of the sequence at positions [p0, p1) after the defaults of the seq_* calls
+    std::vector<uint32_t> seq_cells(llama_seq_id seq_id, llama_pos p0, llama_pos p1) const;
 
     ggml_tensor * build_rope_shift(
             const llama_cparams & cparams,
@@ -368,43 +340,44 @@ private:
                llm_graph_result * res,
                   llama_context * lctx) const;
 
-    struct cell_ranges_t {
-        uint32_t strm;
+    // Visits the data of cell ranges of a stream in the order of the state format: the K rows of every layer, then
+    // the V rows (transposed: the V elements, row by row) of every layer.
+    //   header(tensor, is_k, il, n_embd) once per tensor, false stops the visit and is returned
+    //   data(tensor, offset, size)
+    template <typename H, typename D>
+    bool visit_cell_data(uint32_t strm, const cell_ranges_t & ranges, H && header, D && data) const;
 
-        std::vector<std::pair<uint32_t, uint32_t>> data; // ranges, from inclusive, to exclusive
-    };
+    void state_write_meta(llama_io_write_i & io, uint32_t strm, const cell_ranges_t & ranges, llama_seq_id seq_id) const;
+    void state_write_data(llama_io_write_i & io, uint32_t strm, const cell_ranges_t & ranges) const;
 
-    void state_write_meta(llama_io_write_i & io, const cell_ranges_t & cr, llama_seq_id seq_id = -1) const;
-    void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
-
-    // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
-    bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
+    // sinfo_in: cells to use instead of searching
+    bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id, const slot_info * sinfo_in);
     bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
 
+    // also zeroes the data of the cells of sinfo
     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);
 };
 
 class llama_kv_cache_context : public llama_memory_context_i {
 public:
-    // some shorthands
     using slot_info_vec_t  = llama_kv_cache::slot_info_vec_t;
     using stream_copy_info = llama_kv_cache::stream_copy_info;
 
-    // used for errors
+    // a failure
     llama_kv_cache_context(llama_memory_status status);
 
-    // used to create a full-cache context
+    // the full cache
     llama_kv_cache_context(
             llama_kv_cache * kv);
 
-    // used to create an update context
+    // a pending update
     llama_kv_cache_context(
             llama_kv_cache * kv,
             llama_context * lctx,
             bool do_shift,
             stream_copy_info sc_info);
 
-    // used to create a batch processing context from a batch
+    // a batch
     llama_kv_cache_context(
             llama_kv_cache * kv,
             slot_info_vec_t sinfos,
@@ -412,97 +385,79 @@ public:
 
     virtual ~llama_kv_cache_context();
 
-    //
-    // llama_memory_context_i
-    //
-
     bool next()  override;
     bool apply() override;
 
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
 
-    //
-    // llama_kv_cache_context specific API
-    //
+    uint32_t get_n_kv()      const { return n_kv; }
+    uint32_t get_n_kv_rows() const { return n_kv_rows; }
 
-    uint32_t get_n_kv() const;
-    uint32_t get_n_kv_rows() const;
+    // the rest forwards to the cache with the slot of the current ubatch
 
-    ggml_type type_k() const;
-    ggml_type type_v() const;
+    ggml_type type_k() const { return kv->type_k(); }
+    ggml_type type_v() const { return kv->type_v(); }
 
-    // get views of the current state of the cache
-    ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
-    ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
+    ggml_tensor * get_k(ggml_context * ctx, int32_t il) const { return kv->get_k(ctx, il, n_kv, sinfos[i_cur]); }
+    ggml_tensor * get_v(ggml_context * ctx, int32_t il) const { return kv->get_v(ctx, il, n_kv, sinfos[i_cur]); }
 
-    ggml_tensor * get_k_scale(int32_t il) const;
-    ggml_tensor * get_v_scale(int32_t il) const;
+    ggml_tensor * get_k_scale(int32_t il) const { return kv->get_k_scale(il); }
+    ggml_tensor * get_v_scale(int32_t il) const { return kv->get_v_scale(il); }
 
-    // store k_cur and v_cur in the cache based on the provided head location
-    // note: the heads in k_cur and v_cur should be laid out contiguously in memory
-    //   - k_cur  [n_embd_head_k, n_head_k, n_tokens]
-    //   - k_idxs [n_tokens]
-    //   - v_cur  [n_embd_head_v, n_head_v, n_tokens]
-    //   - v_idxs [n_tokens] or [n_tokens*n_embd_v_gqa] depending if V cache is transposed
-    ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const;
-    ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const;
+    ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggml_tensor * k_idxs, int32_t il) const {
+        return kv->cpy_k(ctx, k_cur, k_idxs, il, sinfos[i_cur]);
+    }
+    ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const {
+        return kv->cpy_v(ctx, v_cur, v_idxs, il, sinfos[i_cur]);
+    }
 
-    // create destination indices for each head of the current batch for where it would be written in the KV cache
-    // the indices address the global KV cache (not per stream) - this is not relevant for the user of this API, but
-    //   helps understand the implementation logic of cpy_k and cpy_v
-    ggml_tensor * build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
-    ggml_tensor * build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const;
+    ggml_tensor * build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const { return kv->build_input_k_idxs(ctx, ubatch); }
+    ggml_tensor * build_input_v_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const { return kv->build_input_v_idxs(ctx, ubatch); }
 
-    std::vector<ggml_tensor *> get_k_rot() const;
-    std::vector<ggml_tensor *> get_v_rot() const;
+    std::vector<ggml_tensor *> get_k_rot() const { return kv->get_k_rot(); }
+    std::vector<ggml_tensor *> get_v_rot() const { return kv->get_v_rot(); }
 
-    void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
-    void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_k_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const { kv->set_input_k_idxs(dst, ubatch, sinfos[i_cur]); }
+    void set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const { kv->set_input_v_idxs(dst, ubatch, sinfos[i_cur]); }
 
-    void set_input_k_shift   (ggml_tensor * dst) const;
-    void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
-    void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_k_shift(ggml_tensor * dst) const { kv->set_input_k_shift(dst); }
+
+    void set_input_attn_mask(const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const {
+        kv->set_input_attn_mask(attn_mask, ubatch, causal_attn);
+    }
+    void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const { kv->set_input_pos_bucket(dst, ubatch); }
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
-            const llama_ubatch * ubatch, uint32_t kpool) const;
-    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
+            const llama_ubatch * ubatch, uint32_t kpool) const {
+        kv->set_input_kpool(pool_idxs, pool_pos, pool_mask, tail_idxs, ubatch, sinfos[i_cur], kpool, n_kv);
+    }
+    void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
+        kv->set_input_relative_pos(dst, ubatch, extent);
+    }
 
-    // see llama_kv_cache::get_prev_tokens()
-    void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+    void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
+        kv->get_prev_tokens(ubatch, n, res);
+    }
 
 private:
     llama_memory_status status;
 
-    llama_kv_cache * kv;
-    llama_context * lctx;
+    llama_kv_cache * kv   = nullptr;
+    llama_context  * lctx = nullptr;
 
-    //
-    // update context
-    //
-
+    // update
     bool do_shift = false;
 
     stream_copy_info sc_info;
 
-    //
-    // batch processing context
-    //
-
-    // the index of the cur ubatch to process
+    // batch
     size_t i_cur = 0;
 
     slot_info_vec_t sinfos;
 
     std::vector<llama_ubatch> ubatches;
 
-    //
-    // data needed for building the compute graph for the current ubatch:
-    //
-
-    // a heuristic, to avoid attending the full cache if it is not yet utilized
-    // as the cache gets filled, the benefit from this heuristic disappears
-    int32_t n_kv;
-
-    // see llama_kv_cache::get_n_kv_rows
+    // of the current ubatch, see llama_kv_cache::get_n_kv() and get_n_kv_rows()
+    int32_t  n_kv      = 0;
     uint32_t n_kv_rows = 0;
 };

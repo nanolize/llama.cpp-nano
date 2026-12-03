@@ -4,36 +4,25 @@
 #include "llama.h"
 #include "llama-arch.h"
 
-#include <vector>
+#include <string>
 
+// Collects the metadata and the tensors of a loaded model in a GGUF context and writes it to a file.
 struct llama_model_saver {
     struct gguf_context * gguf_ctx = nullptr;
     const struct llama_model * model;
     const struct LLM_KV llm_kv;
 
+    // aborts for an architecture that llama_arch_supports_save() excludes
     llama_model_saver(const struct llama_model * model);
     ~llama_model_saver();
 
-    void add_kv(enum llm_kv key, uint32_t     value);
-    void add_kv(enum llm_kv key, int32_t      value);
-    void add_kv(enum llm_kv key, uint64_t     value);
-    void add_kv(enum llm_kv key, float        value);
-    void add_kv(enum llm_kv key, bool         value);
-    void add_kv(enum llm_kv key, const char * value);
-
-    [[noreturn]]
-    void add_kv(enum llm_kv key, char value); // needed to make the template below compile
-
-    template <typename Container>
-    void add_kv(enum llm_kv key, const Container & value, bool per_layer = false);
-
-    void add_kv(enum llm_kv key, const std::vector<std::string> & value);
-
+    // a tensor whose name is already added is skipped; only the RoPE frequency tensors may repeat
     void add_tensor(const struct ggml_tensor * tensor);
 
     void add_kv_from_model();
 
     void add_tensors_from_model();
 
+    // the tensor data is read from the model while writing
     void save(const std::string & path_model);
 };

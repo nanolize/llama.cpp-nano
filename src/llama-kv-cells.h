@@ -43,64 +43,57 @@ static inline int ctz64(uint64_t x) {
 }
 
 struct llama_kv_cell_ext {
-    // 2D spatial positions, typically used for M-RoPE
+    // 2D position (M-RoPE)
     llama_pos x = 0;
     llama_pos y = 0;
 
-    // when tok = LLAMA_TOKEN_NULL when the cell is produced by embedding input (i.e. multimodal)
-    // use case: n-gram embeddings hash
+    // LLAMA_TOKEN_NULL for a cell written from an input embedding
     llama_token tok = LLAMA_TOKEN_NULL;
 
-    // return true if the current 2D spatial position is greater than other
+    // whether this 2D position comes after (ox, oy) in row order
     bool is_2d_gt(llama_pos ox, llama_pos oy) const {
-        return (y > oy) || (y == oy && x > ox);
+        return y != oy ? y > oy : x > ox;
     }
 
     void reset() {
-        static_assert(std::is_trivially_copyable_v<llama_kv_cell_ext>);
-
-        *this = llama_kv_cell_ext{};
+        *this = {};
     }
 };
 
-// the data of one slice of a ubatch, used to build the cell rows of the kv_rows attention (see ggml_flash_attn_ext_rows)
+// one slice of a ubatch for the kv_rows attention (see ggml_flash_attn_ext_rows)
 struct llama_kv_rows_slice {
-    std::vector<llama_seq_id> seq_ids; // the sequences whose cells form the list of the slice
+    std::vector<llama_seq_id> seq_ids; // their cells make up the row list of the slice
 
-    // min position of the cells that are not masked by the SWA (-1 if all cells are kept)
-    llama_pos p_min = -1;
+    llama_pos p_min = -1; // cells below this position are left out (SWA); -1 keeps all
 };
 
-// meta information about KV cells that can be part of multiple sequences at the same time
-// TODO: add unit tests
+// Bookkeeping of the KV cells: position, extra data, pending shift and set of sequences of each cell.
 class llama_kv_cells {
 public:
     using seq_set_t = std::bitset<LLAMA_MAX_SEQ>;
 
     void reset() {
-        for (uint32_t i = 0; i < pos.size(); ++i) {
-            pos[i]   = -1;
-            ext[i].reset();
-            shift[i] =  0;
-            seq[i].reset();
-        }
+        const size_t n = pos.size();
+
+        pos.assign(n, -1);
+        ext.assign(n, {});
+        shift.assign(n, 0);
+        seq.assign(n, {});
 
         has_shift = false;
-
         used.clear();
 
-        for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
-            seq_pos[s].clear();
-            std::fill(seq_bits[s].begin(), seq_bits[s].end(), 0);
+        for (auto & sp : seq_pos) {
+            sp.clear();
+        }
+        for (auto & bits : seq_bits) {
+            std::fill(bits.begin(), bits.end(), 0);
         }
     }
 
     void reset_shift() {
         has_shift = false;
-
-        for (uint32_t i = 0; i < shift.size(); ++i) {
-            shift[i] = 0;
-        }
+        std::fill(shift.begin(), shift.end(), 0);
     }
 
     uint32_t size() const {
@@ -109,12 +102,9 @@ public:
 
     void resize(uint32_t n) {
         pos.resize(n);
-        ext.resize(n);
-        shift.resize(n);
-        seq.resize(n);
 
-        for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
-            seq_bits[s].clear();
+        for (auto & bits : seq_bits) {
+            bits.clear();
         }
 
         reset();
@@ -122,7 +112,7 @@ public:
 
     bool is_empty(uint32_t i) const {
         assert(i < pos.size());
-        assert((pos[i] < 0 && pos[i] == -1) || pos[i] >= 0);
+        assert(pos[i] >= -1);
 
         return pos[i] == -1;
     }
@@ -131,14 +121,12 @@ public:
         return used.size();
     }
 
-    // the index of the first cell that is used
-    // return 0 if no cells are used
+    // index of the first used cell, 0 if there is none
     uint32_t used_min() const {
         return used.empty() ? 0 : *used.begin();
     }
 
-    // the index of the last cell that is used + 1
-    // return 0 if no cells are used
+    // index after the last used cell, 0 if there is none
     uint32_t used_max_p1() const {
         return used.empty() ? 0 : *used.rbegin() + 1;
     }
@@ -147,179 +135,69 @@ public:
         return has_shift;
     }
 
-    // move cell isrc to idst (used during defrag)
-    //void mv(uint32_t isrc, uint32_t idst) {
-    //    assert(isrc < pos.size());
-    //    assert(idst < pos.size());
-
-    //    assert(pos[idst] == -1);
-    //    assert(pos[isrc] != -1);
-
-    //    pos  [idst] = pos  [isrc];
-    //    shift[idst] = shift[isrc];
-    //    seq  [idst] = seq  [isrc];
-
-    //    pos  [isrc] = -1;
-    //    shift[isrc] =  0;
-    //    seq  [isrc].reset();
-
-    //    used.erase (isrc);
-    //    used.insert(idst);
-    //}
-
-    // copy the state of cells [i, i + n) (used for save/restore the state of the cells)
+    // snapshot of pos, ext and seq of cells [i, i + n), to give back to set()
     llama_kv_cells cp(uint32_t i, uint32_t n) const {
         assert(i + n <= pos.size());
 
-        llama_kv_cells res;
-
-        res.resize(n);
-
-        for (uint32_t j = 0; j < n; ++j) {
-            const auto idx = i + j;
-
-            res.pos[j] = pos[idx];
-            res.ext[j] = ext[idx];
-            res.seq[j] = seq[idx];
-
-            assert(shift[idx] == 0);
-        }
-
-        return res;
+        return snapshot(n, [i](uint32_t j) { return i + j; });
     }
 
-    // copy the state of cells [idxs[0], idxs[1], ..., idxs[idxs.size() - 1])
     llama_kv_cells cp(const std::vector<uint32_t> & idxs) const {
-        llama_kv_cells res;
-
-        res.resize(idxs.size());
-
-        for (uint32_t j = 0; j < idxs.size(); ++j) {
-            const auto idx = idxs[j];
-
-            res.pos[j] = pos[idx];
-            res.ext[j] = ext[idx];
-            res.seq[j] = seq[idx];
-
-            assert(shift[idx] == 0);
-        }
-
-        return res;
+        return snapshot(idxs.size(), [&](uint32_t j) { return idxs[j]; });
     }
 
-    // set the state of cells [i, i + other.pos.size()) (used for save/restore the state of the cells)
+    // puts a snapshot back into cells [i, i + other.size())
     void set(uint32_t i, const llama_kv_cells & other) {
         assert(i + other.pos.size() <= pos.size());
 
-        for (uint32_t j = 0; j < other.pos.size(); ++j) {
-            const auto idx = i + j;
-
-            if (pos[idx] == -1 && other.pos[j] != -1) {
-                used.insert(i + j);
-            }
-
-            if (pos[idx] != -1 && other.pos[j] == -1) {
-                used.erase(i + j);
-            }
-
-            if (pos[idx] != -1) {
-                seq_pos_rm(i + j);
-            }
-
-            pos[idx] = other.pos[j];
-            ext[idx] = other.ext[j];
-            seq[idx] = other.seq[j];
-
-            if (pos[idx] != -1) {
-                seq_pos_add(i + j);
-            }
-
-            assert(shift[idx] == 0);
-        }
+        restore(other, [i](uint32_t j) { return i + j; });
     }
 
-    // set the state of cells [idxs[0], idxs[1], ..., idxs[idxs.size() - 1])
     void set(const std::vector<uint32_t> & idxs, const llama_kv_cells & other) {
         assert(idxs.size() == other.pos.size());
 
-        for (uint32_t j = 0; j < other.pos.size(); ++j) {
-            const auto idx = idxs[j];
-
-            if (pos[idx] == -1 && other.pos[j] != -1) {
-                used.insert(idx);
-            }
-
-            if (pos[idx] != -1 && other.pos[j] == -1) {
-                used.erase(idx);
-            }
-
-            if (pos[idx] != -1) {
-                seq_pos_rm(idx);
-            }
-
-            pos[idx] = other.pos[j];
-            ext[idx] = other.ext[j];
-            seq[idx] = other.seq[j];
-
-            if (pos[idx] != -1) {
-                seq_pos_add(idx);
-            }
-
-            assert(shift[idx] == 0);
-        }
+        restore(other, [&](uint32_t j) { return idxs[j]; });
     }
 
-    // clear a non-empty cell
+    // empties a used cell
     void rm(uint32_t i) {
         assert(i < pos.size());
         assert(pos[i] != -1);
 
         seq_pos_rm(i);
         seq[i].reset();
-
-        pos[i] = -1;
-        ext[i].reset();
-        shift[i] = 0;
-
-        used.erase(i);
+        release(i);
     }
 
-    // note: call only if the cell has seq_id
-    // return true if the cell becomes empty
+    // the cell must hold seq_id; true if the cell becomes empty
     bool seq_rm(uint32_t i, llama_seq_id seq_id) {
         assert(i < pos.size());
+        assert(seq_id >= 0);
         assert(seq[i].test(seq_id));
         assert(pos[i] != -1);
-        assert(seq_id >= 0);
 
         seq[i].reset(seq_id);
         seq_pos_dec(seq_id, i);
 
-        if (seq[i].none()) {
-            pos[i] = -1;
-            ext[i].reset();
-            shift[i] = 0;
-
-            used.erase(i);
-
-            return true;
+        if (seq[i].any()) {
+            return false;
         }
 
-        return false;
+        release(i);
+
+        return true;
     }
 
-    // remove seq_id from its cells at positions in [p0, p1)
-    // return the lowest index of a cell that becomes empty, or size() if none does
+    // takes seq_id out of its cells at positions [p0, p1)
+    // returns the lowest cell that becomes empty, size() if none does
     uint32_t seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
-        assert(seq_id >= 0);
-        assert(seq_id < LLAMA_MAX_SEQ);
-
         uint32_t res = size();
 
-        const auto & sp = seq_pos[seq_id];
+        const auto & sp = seq_pos_get(seq_id);
+
         for (auto it = sp.lower_bound({ p0, 0 }); it != sp.end() && it->first < p1; ) {
-            const uint32_t i = it->second;
-            ++it; // advance first: seq_rm(i, seq_id) erases this entry from sp
+            // the entry is erased below
+            const uint32_t i = (it++)->second;
 
             if (seq_rm(i, seq_id)) {
                 res = std::min(res, i);
@@ -329,39 +207,31 @@ public:
         return res;
     }
 
-    // return true if the cell becomes empty (i.e. it did not contain seq_id before the call)
+    // leaves only seq_id in the cell; true if the cell becomes empty
     bool seq_keep(uint32_t i, llama_seq_id seq_id) {
         assert(i < pos.size());
 
-        if (seq[i].test(seq_id)) {
-            seq_pos_rm(i);
-            seq[i].reset();
-
-            seq[i].set(seq_id);
-            seq_pos_inc(seq_id, i);
-
+        if (seq[i].none()) {
+            assert(pos[i] == -1);
             return false;
         }
 
-        if (seq[i].any()) {
-            seq_pos_rm(i);
-            seq[i].reset();
+        const bool keep = seq[i].test(seq_id);
 
-            pos[i] = -1;
-            ext[i].reset();
-            shift[i] = 0;
+        seq_pos_rm(i);
+        seq[i].reset();
 
-            used.erase(i);
-
+        if (!keep) {
+            release(i);
             return true;
         }
 
-        assert(pos[i] == -1);
+        seq[i].set(seq_id);
+        seq_pos_inc(seq_id, i);
 
         return false;
     }
 
-    // number of different sequences in the cell
     int seq_count(uint32_t i) const {
         assert(i < pos.size());
         assert(pos[i] != -1);
@@ -369,14 +239,12 @@ public:
         return seq[i].count();
     }
 
-    // the full set of sequences this cell is visible to
     const seq_set_t & seq_get_all(uint32_t i) const {
         assert(i < pos.size());
 
         return seq[i];
     }
 
-    // check if the cell contains seq_id
     bool seq_has(uint32_t i, llama_seq_id seq_id) const {
         assert(i < pos.size());
         assert(seq_id >= 0);
@@ -384,7 +252,7 @@ public:
         return seq[i].test(seq_id);
     }
 
-    // the (pos, cell) pairs of sequence seq_id, ordered by position
+    // (pos, cell) of every cell of the sequence, ordered
     const std::set<std::pair<llama_pos, uint32_t>> & seq_pos_get(llama_seq_id seq_id) const {
         assert(seq_id >= 0);
         assert(seq_id < LLAMA_MAX_SEQ);
@@ -392,25 +260,17 @@ public:
         return seq_pos[seq_id];
     }
 
-    // the token of the cell of sequence seq_id at the largest position <= p
-    // when several cells share that position, the one with the highest index wins
-    // return LLAMA_TOKEN_NULL if the sequence has no cell at or before p
-    // note: used by n-gram input embeddings to recover the tokens preceding a ubatch
+    // Token of the cell of seq_id at the largest position <= p (the highest cell among equal positions),
+    // LLAMA_TOKEN_NULL if there is no such cell.
     llama_token seq_pos_tok_le(llama_seq_id seq_id, llama_pos p) const {
-        assert(seq_id >= 0);
-        assert(seq_id < LLAMA_MAX_SEQ);
+        const auto & sp = seq_pos_get(seq_id);
 
-        const auto & sp = seq_pos[seq_id];
+        const auto it = sp.upper_bound({ p, std::numeric_limits<uint32_t>::max() });
 
-        auto it = sp.upper_bound({ p, std::numeric_limits<uint32_t>::max() });
-        if (it == sp.begin()) {
-            return LLAMA_TOKEN_NULL;
-        }
-
-        return ext[(--it)->second].tok;
+        return it == sp.begin() ? LLAMA_TOKEN_NULL : ext[std::prev(it)->second].tok;
     }
 
-    // note: call only if the cell is not empty and the seq_id is not in the cell
+    // the cell must be used and must not hold seq_id yet
     void seq_add(uint32_t i, llama_seq_id seq_id) {
         assert(i < pos.size());
         assert(pos[i] != -1);
@@ -420,8 +280,7 @@ public:
         seq_pos_inc(seq_id, i);
     }
 
-    // return the sequence id of this cell
-    // note: call only for cells with exactly one sequence
+    // the sequence of a cell that holds exactly one
     llama_seq_id seq_get(uint32_t i) const {
         assert(seq[i].count() == 1);
 
@@ -434,90 +293,63 @@ public:
         return -1;
     }
 
-    // number of cells that contain seq_id
     uint32_t seq_n_cells(llama_seq_id seq_id) const {
-        assert(seq_id >= 0);
-        assert(seq_id < LLAMA_MAX_SEQ);
-
-        return seq_pos[seq_id].size();
+        return seq_pos_get(seq_id).size();
     }
 
-    // number of cells that contain seq_id at a position >= p_min
+    // number of cells of seq_id at positions >= p_min
     uint32_t seq_n_cells(llama_seq_id seq_id, llama_pos p_min) const {
-        assert(seq_id >= 0);
-        assert(seq_id < LLAMA_MAX_SEQ);
-
-        const auto & sp = seq_pos[seq_id];
+        const auto & sp = seq_pos_get(seq_id);
 
         return std::distance(sp.lower_bound({ p_min, 0 }), sp.end());
     }
 
-    // get the lists of the cells that contain any of the sequences of each slice, in cell order
-    // one list of max `n_per_seq` for each slice, padded with -1
-    // the cells of slice s at a position below slices[s].p_min are skipped
+    // For each slice, the cells that hold any of its sequences at a position >= p_min, in cell order.
+    // data: [n_per_seq, slices.size()], padded with -1
     LLAMA_ATTRIBUTE_NOINLINE
     void get_seq_cells(const std::vector<llama_kv_rows_slice> & slices, int32_t * data, int64_t n_per_seq) const {
-        assert(slices.size() >= 1);
-
-        const int64_t n_slices = (int64_t) slices.size();
+        assert(!slices.empty());
 
         const uint32_t n_words = (used_max_p1() + 63)/64;
 
-        for (int64_t s = 0; s < n_slices; ++s) {
-            const llama_pos pm = slices[s].p_min;
-
-            int32_t * dst = data + s*n_per_seq;
-            int32_t * end = dst + n_per_seq;
+        for (const auto & slice : slices) {
+            int32_t * const end = data + n_per_seq;
 
             for (uint32_t w = 0; w < n_words; ++w) {
                 uint64_t word = 0;
-                for (const llama_seq_id seq_id : slices[s].seq_ids) {
-                    const auto & bits = seq_bits[seq_id];
-                    if (w < bits.size()) {
-                        word |= bits[w];
+                for (const llama_seq_id seq_id : slice.seq_ids) {
+                    if (w < seq_bits[seq_id].size()) {
+                        word |= seq_bits[seq_id][w];
                     }
                 }
 
-                for (uint64_t b = word; b != 0; b &= b - 1) {
-                    const int32_t i = 64*w + ctz64(b);
-                    if (pos[i] >= pm) {
-                        GGML_ASSERT(dst < end);
-                        *dst++ = i;
+                for (; word != 0; word &= word - 1) {
+                    const int32_t i = 64*w + ctz64(word);
+                    if (pos[i] >= slice.p_min) {
+                        GGML_ASSERT(data < end);
+                        *data++ = i;
                     }
                 }
             }
 
-            std::fill(dst, end, -1);
+            std::fill(data, end, -1);
+            data = end;
         }
     }
 
-    // the minimum position of sequence seq_id currently present in any of the cells
-    // return -1 if the sequence is not present
+    // -1 if the sequence has no cells
     llama_pos seq_pos_min(llama_seq_id seq_id) const {
-        assert(seq_id >= 0);
-        assert(seq_id < LLAMA_MAX_SEQ);
+        const auto & sp = seq_pos_get(seq_id);
 
-        if (seq_pos[seq_id].empty()) {
-            return -1;
-        }
-
-        return seq_pos[seq_id].begin()->first;
+        return sp.empty() ? -1 : sp.begin()->first;
     }
 
-    // the maximum position of sequence seq_id currently present in any of the cells
-    // return -1 if the sequence is not present
     llama_pos seq_pos_max(llama_seq_id seq_id) const {
-        assert(seq_id >= 0);
-        assert(seq_id < LLAMA_MAX_SEQ);
+        const auto & sp = seq_pos_get(seq_id);
 
-        if (seq_pos[seq_id].empty()) {
-            return -1;
-        }
-
-        return seq_pos[seq_id].rbegin()->first;
+        return sp.empty() ? -1 : sp.rbegin()->first;
     }
 
-    // note: call only if the cell is not empty
     llama_pos pos_get(uint32_t i) const {
         assert(i < pos.size());
         assert(pos[i] != -1);
@@ -532,7 +364,6 @@ public:
         return ext[i];
     }
 
-    // note: call only if the cell is not empty
     llama_pos get_shift(uint32_t i) const {
         assert(i < pos.size());
         assert(pos[i] != -1);
@@ -540,16 +371,14 @@ public:
         return shift[i];
     }
 
-    // check if a cell is not empty and its position is within [p0, p1)
+    // false for an empty cell
     bool pos_in(uint32_t i, llama_pos p0, llama_pos p1) const {
         assert(i < pos.size());
 
         return pos[i] >= p0 && pos[i] < p1;
     }
 
-    // set the position of an empty cell
-    // does not modify "has_shift"
-    // note: call only if the cell is empty
+    // the cell must be empty; has_shift is left alone
     void pos_set(uint32_t i, llama_pos p) {
         assert(i < pos.size());
         assert(pos[i] == -1);
@@ -562,12 +391,11 @@ public:
 
     void ext_set(uint32_t i, llama_kv_cell_ext p) {
         assert(i < ext.size());
+
         ext[i] = p;
     }
 
-    // pos[i] = pos[i] + d
-    // sets "has_shift" to true
-    // note: call only if the cell is not empty
+    // Moves a used cell by d and records the shift; a cell that ends below 0 is emptied (true).
     bool pos_add(uint32_t i, llama_pos d) {
         assert(i < pos.size());
         assert(pos[i] != -1);
@@ -579,34 +407,31 @@ public:
 
         has_shift = true;
 
-        if (pos[i] < 0) {
-            seq[i].reset();
-            pos[i] = -1;
-            shift[i] = 0;
-
-            used.erase(i);
-
-            return true;
+        if (pos[i] >= 0) {
+            seq_pos_add(i);
+            return false;
         }
 
-        seq_pos_add(i);
+        // ext keeps its value here, unlike in the other ways a cell is emptied
+        seq[i].reset();
+        pos[i]   = -1;
+        shift[i] = 0;
+        used.erase(i);
 
-        return false;
+        return true;
     }
 
-    // pos[i] = pos[i] / d
-    // sets "has_shift" to true
-    // note: call only if the cell is not empty
+    // divides the position of a used cell by d and records the shift
     void pos_div(uint32_t i, int d) {
         assert(i < pos.size());
         assert(pos[i] != -1);
 
-        const llama_pos p_old = pos[i];
-
         seq_pos_rm(i);
 
-        pos[i]   /= d;
-        shift[i] += p_old - pos[i];
+        const llama_pos p_new = pos[i]/d;
+
+        shift[i] += pos[i] - p_new;
+        pos[i]    = p_new;
 
         seq_pos_add(i);
 
@@ -616,54 +441,80 @@ public:
 private:
     bool has_shift = false;
 
-    // set of indices of used cells (i.e. pos[i] != -1, allowed to not have any seq_id)
+    // cells with pos != -1 (a used cell may have no sequence for a moment)
     std::set<uint32_t> used;
 
     std::vector<llama_pos> pos;
 
-    // stores extra info per cell
     std::vector<llama_kv_cell_ext> ext;
 
-    // this array accumulates any applied shifts to the pos array since the last reset_shift() call
-    // this is used to queue multiple updates to the pos array, which in the end can be applied in one go:
-    //
-    //   cells.pos_add(x, shift_x);
-    //   cells.pos_div(y, shift_y);
-    //   ...
-    //
-    //   if (cells.has_shift()) {
-    //      for (int i = 0; i < n; ++i) {
-    //          auto shift_i = cells.get_shift(i);
-    //          ...
-    //      }
-    //      cells.reset_shift();
-    //   }
-    //
+    // position changes since the last reset_shift(), which a K-shift applies to the data in one go
     std::vector<llama_pos> shift;
 
-    // the bitset seq[i] tells us which sequences are currently occupying the i-th cell
     std::vector<seq_set_t> seq;
 
-    // the set seq_pos[s] holds one (pos, cell) pair per cell that carries sequence s, ordered by position
-    // this way seq_pos[s].begin() and seq_pos[s].rbegin() give us the min/max positions currently in the cache
-    // and upper_bound() on a position finds the nearest cell of the sequence in logarithmic time
-    //
-    // the cell index is part of the key because a position can occur more than once for the same seq:
-    //  - during performing a cache reuse via (rm + add)
-    //  - some vision models have input embeddings with repeating positions
-    //
+    // The cell is part of the key: a sequence can hold one position in several cells (rm + add reuse, image embeddings).
     std::set<std::pair<llama_pos, uint32_t>> seq_pos[LLAMA_MAX_SEQ];
 
-    // bit i of seq_bits[s] is set if cell i carries sequence s (the transpose of `seq`), used to build the cell lists
-    // allocated on the first cell of the sequence, so the copies made by cp() never allocate it
+    // bit i of seq_bits[s]: cell i holds sequence s. Sized on the first cell of s, so snapshots never allocate it.
     std::vector<uint64_t> seq_bits[LLAMA_MAX_SEQ];
 
-    // helper functions for updating `seq_pos` and `seq_bits`, once cell at a time:
+    // a snapshot fills pos, ext and seq only
+    template <typename F>
+    llama_kv_cells snapshot(uint32_t n, F && idx_of) const {
+        llama_kv_cells res;
+
+        res.resize(n);
+
+        for (uint32_t j = 0; j < n; ++j) {
+            const uint32_t idx = idx_of(j);
+
+            assert(shift[idx] == 0);
+
+            res.pos[j] = pos[idx];
+            res.ext[j] = ext[idx];
+            res.seq[j] = seq[idx];
+        }
+
+        return res;
+    }
+
+    template <typename F>
+    void restore(const llama_kv_cells & other, F && idx_of) {
+        for (uint32_t j = 0; j < other.pos.size(); ++j) {
+            const uint32_t idx = idx_of(j);
+
+            assert(shift[idx] == 0);
+
+            if (pos[idx] != -1) {
+                seq_pos_rm(idx);
+            }
+
+            pos[idx] = other.pos[j];
+            ext[idx] = other.ext[j];
+            seq[idx] = other.seq[j];
+
+            if (pos[idx] != -1) {
+                seq_pos_add(idx);
+                used.insert(idx);
+            } else {
+                used.erase(idx);
+            }
+        }
+    }
+
+    // empties a cell whose sequences are already taken out
+    void release(uint32_t i) {
+        pos[i] = -1;
+        ext[i].reset();
+        shift[i] = 0;
+
+        used.erase(i);
+    }
 
     void seq_pos_dec(llama_seq_id s, uint32_t i) {
-        const auto n = seq_pos[s].erase({ pos[i], i });
+        [[maybe_unused]] const auto n = seq_pos[s].erase({ pos[i], i });
         assert(n == 1);
-        GGML_UNUSED(n);
 
         seq_bits[s][i/64] &= ~(1ull << (i%64));
     }
@@ -678,7 +529,7 @@ private:
         seq_bits[s][i/64] |= 1ull << (i%64);
     }
 
-    // remove cell i
+    // take cell i out of / put it into the indexes of all its sequences
     void seq_pos_rm(uint32_t i) {
         for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
             if (seq[i].test(s)) {
@@ -687,7 +538,6 @@ private:
         }
     }
 
-    // add cell i
     void seq_pos_add(uint32_t i) {
         for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
             if (seq[i].test(s)) {

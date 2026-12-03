@@ -2,12 +2,11 @@
 
 #include "llama.h"
 
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
-#include <memory>
 
-// pre-tokenization types
 enum llama_vocab_pre_type {
     LLAMA_VOCAB_PRE_TYPE_DEFAULT           = 0,
     LLAMA_VOCAB_PRE_TYPE_LLAMA3            = 1,
@@ -80,7 +79,6 @@ enum llama_vocab_pre_type {
     LLAMA_VOCAB_PRE_TYPE_RAON              = 68,
 };
 
-// HF Metaspace pre-tokenizer prepend_scheme
 enum llama_metaspace_prepend_scheme {
     LLAMA_METASPACE_PREPEND_SCHEME_NEVER  = 0,
     LLAMA_METASPACE_PREPEND_SCHEME_FIRST  = 1,
@@ -101,7 +99,6 @@ struct llama_vocab {
         bool nfc           = false;
         bool lowercase     = true;
         bool strip_accents = true;
-        // TODO: clean_text, handle_chinese_chars
     };
 
     llama_vocab();
@@ -131,6 +128,7 @@ struct llama_vocab {
     uint8_t     token_to_byte(llama_token id) const;
     llama_token byte_to_token(uint8_t ch)     const;
 
+    // LLAMA_TOKEN_NULL when the text is no token
     llama_token text_to_token(const std::string & text) const;
 
     const token_data & get_token_data(llama_token id) const;
@@ -177,11 +175,13 @@ struct llama_vocab {
 
     int max_token_len() const;
 
+    // -1 when the pair is no merge
     int find_bpe_rank(std::string_view token_left, std::string_view token_right) const;
     std::vector<std::string> get_bpe_merges() const;
 
     std::vector<char> get_precompiled_charsmap() const;
 
+    // returns the number of tokens, or minus the number needed when n_tokens_max is too small
     int32_t tokenize(
                    const char * text,
                       int32_t   text_len,
@@ -195,7 +195,7 @@ struct llama_vocab {
                          bool   add_special,
                          bool   parse_special = false) const;
 
-    // does not write null-terminator to buf
+    // writes no null terminator; returns the byte count, or minus the count needed when length is too small
     int32_t token_to_piece(
                   llama_token   token,
                          char * buf,
@@ -203,7 +203,7 @@ struct llama_vocab {
                       int32_t   lstrip,
                          bool   special) const;
 
-    // use cached data
+    // cached piece, rendered as with special = true
     const std::string & token_to_piece(llama_token token) const;
 
     int32_t detokenize(

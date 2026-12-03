@@ -4,16 +4,20 @@
 #include "llama-graph.h"
 #include "llama-memory.h"
 
+#include "ggml-cpp.h"
+
 #include <map>
 #include <set>
 #include <vector>
 
-//
-// llama_memory_recurrent
-//
+struct llama_hparams;
+struct llama_model;
 
-// TODO: extract the cache state used for graph computation into llama_memory_recurrent_context_i
-//       see the implementation of llama_kv_cache_context_i for an example how to do it
+// Allocates the tensors of ctx on buft, or throws. With no_alloc they get an empty buffer instead, which keeps
+// the scheduler from allocating them: their memory use is then ggml_backend_alloc_ctx_tensors_from_buft_size().
+ggml_backend_buffer_ptr llama_memory_alloc_ctx(ggml_context * ctx, ggml_backend_buffer_type_t buft, bool no_alloc, const char * name);
+
+// One cell holds the whole state of a sequence. cells[seq_id].tail is the cell of sequence seq_id.
 class llama_memory_recurrent : public llama_memory_i {
 public:
     llama_memory_recurrent(
@@ -29,10 +33,6 @@ public:
         const layer_filter_cb & filter);
 
     ~llama_memory_recurrent() = default;
-
-    //
-    // llama_memory_i
-    //
 
     llama_memory_context_ptr init_batch(
             llama_batch_allocr & balloc,
@@ -56,51 +56,51 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
+    // Splits the batch by sequence if embd_all, else in equal parts that keep the last 1 + n_rs_seq tokens of a
+    // sequence in one ubatch, so its rollback snapshots stay valid. False if tokens are left over.
+    bool split_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all, bool sequential,
+            std::vector<llama_ubatch> & ubatches) const;
+
+    // dry run of find_slot over the ubatches; cells, head and used are restored
     bool prepare(const std::vector<llama_ubatch> & ubatches);
 
-    // find a contiguous slot of memory cells and emplace the ubatch there
+    // places the sequences of the ubatch in the contiguous cells [head, head + n)
     bool find_slot(const llama_ubatch & ubatch);
 
     bool get_can_shift() const override;
 
-    // state write/load
-
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
-    uint32_t head = 0; // the location where the batch will be placed in the cache (see find_slot())
-    uint32_t size = 0; // total number of cells, shared across all sequences
-    uint32_t used = 0; // used cells (i.e. at least one seq_id)
+    uint32_t head = 0; // first cell of the last slot
+    uint32_t size = 0; // cells, shared by all sequences
+    uint32_t used = 0; // cells with a sequence
 
-    // number of recurrent-state snapshots per seq for rollback; tensors are widened to (1 + n_rs_seq) groups
+    // rollback snapshots per sequence: without rs_replay the tensors hold 1 + n_rs_seq planes of size rows
     uint32_t n_rs_seq = 0;
 
-    // per-seq rollback index
+    // per sequence, the plane the next ubatch reads its state from; reset by s_copy()
     std::vector<uint32_t> rs_idx;
 
-    // deferred commit: keep one state plane plus the inputs of the last ubatch, replay the accepted part in the next ubatch
+    // one plane plus the inputs of the last ubatch, of which the next ubatch replays the accepted part
     bool rs_replay = false;
 
     void set_rs_idx(llama_seq_id seq_id, uint32_t idx);
 
-    // computed before each graph build
-    uint32_t n = 0;
+    uint32_t n = 0; // cells of the last slot
 
-    // first zero-ed state
-    int32_t rs_z = -1;
+    int32_t rs_z = -1; // first cell of the last slot that no cell copies from, read as the zero state
 
-    // TODO: optimize for recurrent state needs
     struct mem_cell {
         llama_pos pos  = -1;
-        int32_t   src  = -1; // used to know where states should be copied from
-        int32_t   src0 = -1; // like src, but only used when setting the inputs (allowing to copy once)
+        int32_t   src  = -1; // cell the state is copied from
+        int32_t   src0 = -1; // src as it was when the slot was found, read when the inputs are set
         int32_t   tail = -1;
 
-        // largest rollback whose snapshot the last ubatch guarantees: a ubatch of n <= n_rs_seq + 1 tokens
-        // writes snapshots 0..n-1, a longer one only guarantees the final state (ggml_ssm_scan)
+        // largest rollback the last ubatch allows: n <= n_rs_seq + 1 tokens leave the snapshots 0..n-1
         uint32_t rs_max = 0;
 
-        // rs_replay: valid tokens in the pending rows, and the pending tokens the current ubatch replays
+        // rs_replay: valid tokens in the pending rows, and how many of them the current ubatch replays
         uint32_t rs_pend = 0;
         uint32_t rs_rep  = 0;
 
@@ -121,105 +121,84 @@ public:
 
     std::vector<mem_cell> cells;
 
-    // per layer
+    // per layer, nullptr for a layer the filter left out
     std::vector<ggml_tensor *> r_l;
     std::vector<ggml_tensor *> s_l;
-    // a second conv history that must stay replicated across devices, so it cannot share the r row
-    std::vector<ggml_tensor *> p_l;
-    // rs_replay pending gdn inputs: k, v, and the gates then the betas
+    std::vector<ggml_tensor *> p_l; // PLE conv history
+    // rs_replay: pending k, v, and gates then betas
     std::vector<ggml_tensor *> spk_l;
     std::vector<ggml_tensor *> spv_l;
     std::vector<ggml_tensor *> spgb_l;
 
 private:
-    //const llama_model & model;
     const llama_hparams & hparams;
 
     const uint32_t n_seq_max = 1;
 
-    // ggml contexts for the RS cache along with the allocated backend buffers:
-    llama_memory_bufs ctxs_bufs;
+    const bool no_alloc;
 
-    // true if no layers - can happen if the layer filter removes all layers
+    std::vector<std::pair<ggml_context_ptr, ggml_backend_buffer_ptr>> ctxs_bufs;
+
+    // the filter left no layer
     bool is_empty() const;
 
-    size_t total_size() const;
-
-    size_t size_r_bytes() const;
-    size_t size_s_bytes() const;
-    size_t size_p_bytes() const;
-
-    void state_write_meta(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges, llama_seq_id seq_id = -1) const;
-    void state_write_data(llama_io_write_i & io, const std::vector<std::pair<uint32_t, uint32_t>> & cell_ranges) const;
-
-    bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id = -1);
+    bool state_read_meta(llama_io_read_i & io, uint32_t cell_count, llama_seq_id dest_seq_id);
     bool state_read_data(llama_io_read_i & io, uint32_t cell_count);
 
+    // zeroes what a failed state_read_data() may have written to the cells [cell_head, cell_head + cell_count)
     void state_clear(llama_seq_id seq_id, uint32_t cell_head, uint32_t cell_count);
 };
 
 class llama_memory_recurrent_context : public llama_memory_context_i {
 public:
-    // used for errors
     llama_memory_recurrent_context(llama_memory_status status);
 
-    // used to create a full-cache or update context
+    // full cache
     llama_memory_recurrent_context(
             llama_memory_recurrent * mem);
 
-    // used to create a batch processing context from a batch
     llama_memory_recurrent_context(
             llama_memory_recurrent * mem,
             std::vector<llama_ubatch> ubatches);
 
     virtual ~llama_memory_recurrent_context();
 
-    //
-    // llama_memory_context_i
-    //
-
     bool next()  override;
     bool apply() override;
 
-    llama_memory_status  get_status() const override;
-    const llama_ubatch & get_ubatch() const override;
+    llama_memory_status  get_status() const override { return status; }
+    const llama_ubatch & get_ubatch() const override { return ubatches[i_next]; }
 
-    //
-    // llama_memory_recurrent_context specific API
-    //
-
-    uint32_t get_n_rs() const;
-    uint32_t get_head() const;
-    int32_t  get_rs_z() const;
-    uint32_t get_size() const;
+    // the cells of the slot, or all cells of a full cache
+    uint32_t get_n_rs() const { return is_full ? mem->size : mem->n; }
+    uint32_t get_head() const { return is_full ? 0 : mem->head; }
+    int32_t  get_rs_z() const { return is_full ? 0 : mem->rs_z; }
+    uint32_t get_size() const { return mem->size; }
     bool     get_rs_in_place() const; // every state of the ubatch is read from its own cell
 
-    ggml_tensor * get_r_l(int32_t il) const;
-    ggml_tensor * get_s_l(int32_t il) const;
-    ggml_tensor * get_p_l(int32_t il) const;
-    ggml_tensor * get_spk_l (int32_t il) const;
-    ggml_tensor * get_spv_l (int32_t il) const;
-    ggml_tensor * get_spgb_l(int32_t il) const;
+    ggml_tensor * get_r_l(int32_t il) const    { return mem->r_l[il]; }
+    ggml_tensor * get_s_l(int32_t il) const    { return mem->s_l[il]; }
+    ggml_tensor * get_p_l(int32_t il) const    { return mem->p_l[il]; }
+    ggml_tensor * get_spk_l (int32_t il) const { return mem->spk_l[il]; }
+    ggml_tensor * get_spv_l (int32_t il) const { return mem->spv_l[il]; }
+    ggml_tensor * get_spgb_l(int32_t il) const { return mem->spgb_l[il]; }
 
+    // row of the state that cell head + i reads; resets the rollback index of its sequence
     int32_t s_copy(int i) const;
 
-    bool     get_rs_replay() const;
-    bool     get_rs_snapshots() const; // rollback keeps per-seq snapshots: the states are never in place
-    uint32_t get_rs_rep(int i) const; // pending tokens replayed by ubatch seq i
+    bool     get_rs_replay() const { return mem->rs_replay; }
+    // rollback through snapshot planes, so the states are never in place
+    bool     get_rs_snapshots() const { return mem->n_rs_seq != 0 && !mem->rs_replay; }
+    uint32_t get_rs_rep(int i) const { return is_full ? 0 : mem->cells[i + mem->head].rs_rep; }
 
 private:
     const llama_memory_status status;
 
-    llama_memory_recurrent * mem;
+    llama_memory_recurrent * mem = nullptr;
 
     size_t i_next = 0;
 
     std::vector<llama_ubatch> ubatches;
-
-    //
-    // data needed for building the compute graph for the current ubatch:
-    // TODO: extract all the state like `head` and `n` here
-    //
 
     const bool is_full = false;
 };

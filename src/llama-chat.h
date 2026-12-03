@@ -65,10 +65,13 @@ enum llm_chat_template {
 
 struct llama_chat_message;
 
+// throws std::out_of_range for a name that is not built in
 llm_chat_template llm_chat_template_from_str(const std::string & name);
 
+// tmpl is a built-in name or the text of a Jinja template, recognized by the markers it contains
 llm_chat_template llm_chat_detect_template(const std::string & tmpl);
 
+// returns the size of dest, or -1 (dest untouched) for a template without a formatter
 int32_t llm_chat_apply_template(
     llm_chat_template tmpl,
     const std::vector<const llama_chat_message *> & chat,

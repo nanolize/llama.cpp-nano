@@ -18,16 +18,11 @@
 
 struct llama_model;
 class llama_batch_allocr;
-class llama_moe_cache;
 
 class llama_io_read_i;
 class llama_io_write_i;
 
-// "memory" as in abstract memory for the context
-struct llama_memory_i;
-struct llama_memory_context_i;
-
-// stores copy of the memory in device buffer. used for fast state save/load
+// device copy of the memory tensors of a sequence (LLAMA_STATE_SEQ_FLAGS_ON_DEVICE)
 struct llama_memory_buffer {
     int n_tensors = 0;
     size_t total_size = 0;
@@ -36,26 +31,20 @@ struct llama_memory_buffer {
 
     ggml_context_ptr ctx;
 
-    std::vector<ggml_tensor *> org;
-    std::vector<ggml_tensor *> cpy;
+    std::vector<ggml_tensor *> org; // views of the memory tensors
+    std::vector<ggml_tensor *> cpy; // their copies in buf
 };
 
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
 struct llama_context {
-    // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
             const llama_model & model,
                   llama_context_params params);
 
     ~llama_context();
 
-    // reserve a new backend scheduler (if needed)
-    // for example, when:
-    //   - changing loras
-    //   - changing samplers
-    //   - changing attention type
-    //   - etc.
+    // reserves the scheduler for the worst-case graphs, if a setting that shapes the graph changed
     void sched_reserve();
 
     void synchronize();
@@ -76,7 +65,7 @@ struct llama_context {
 
     llama_memory_t get_memory() const;
 
-    // return true if the memory was updated
+    // true if the memory was updated
     bool memory_update(bool optimize);
 
     enum llama_pooling_type pooling_type() const;
@@ -93,8 +82,8 @@ struct llama_context {
 
     float * get_embeddings_layer_inp(uint32_t lid);
 
-    ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
-    ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
+    ggml_tensor * get_layer_inp_dev() const { return layer_inp.tensor; }
+    ggml_tensor * get_h_nextn_dev()   const { return h_nextn.tensor; }
 
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
@@ -125,15 +114,14 @@ struct llama_context {
     void set_embeddings_layer_inp(uint32_t lid, bool enable);
     void set_embeddings_layer_inp_dev(bool value);
 
-    // whether decode accepts entries whose embd is a row of ctx_other's layer input device buffer
+    // whether decode takes entries whose embd is a row of ctx_other's layer input device buffer
     bool supports_embd_row() const;
 
-    // h_nextn device buffer, see llama_set_embeddings_nextn_dev()
     bool set_embeddings_nextn_dev(bool value);
     bool get_h_nextn_rows(int64_t row0, int64_t n_rows, float * out);
     bool set_h_nextn_rows(int64_t row0, int64_t n_rows, const float * data);
 
-    // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
+    // state rows are read from the h_nextn device buffer of ctx_src
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
     void set_nextn_layer_offset(int32_t offset);
@@ -150,10 +138,8 @@ struct llama_context {
                 int32_t   il_start,
                 int32_t   il_end);
 
-    // process a single ubatch with a specific graph type
-    // if memory_context is provided, it will be applied first to the context's memory
-    // ret contains the status of the graph computation
-    // returns nullptr only if ret != GGML_STATUS_SUCCESS
+    // applies mctx (if any), then builds or reuses the graph of the ubatch and computes it
+    // returns nullptr with the reason in ret unless ret is GGML_STATUS_SUCCESS
     llm_graph_result * process_ubatch(
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
@@ -163,7 +149,6 @@ struct llama_context {
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
 
-    // compat version
     int encode(const llama_batch & batch_inp);
     int decode(const llama_batch & batch_inp);
 
@@ -219,7 +204,6 @@ struct llama_context {
 
     void opt_init(struct llama_model * model, struct llama_opt_params lopt_params);
 
-    // TODO: more flexible combinations of logical/physical batch size and context size
     void opt_epoch(
             ggml_opt_dataset_t      dataset,
             ggml_opt_result_t       result_train,
@@ -240,53 +224,85 @@ struct llama_context {
             int64_t                          ndata_in_loop,
             int64_t                          t_loop_start);
 
-private:
-    //
-    // output
-    //
-
-    // Make sure enough space is available for outputs.
-    // Returns max number of outputs for which space was reserved.
-    uint32_t output_reserve(int32_t n_outputs);
-
-    void output_reorder();
-
-    // map the output row index `i` to batch index
-    int64_t output_resolve_row(int32_t i) const;
-
-    // async-copy enabled layer-input tensors (per cparams.output_layer_inp)
-    // from backend into host-side embd_layer_inp buffers
-    bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
-
-    // (re)allocate the device buffer for cparams.embeddings_layer_inp_dev
-    void layer_inp_dev_alloc();
-
-    // (re)allocate the device buffer for cparams.embeddings_nextn_dev, false if it does not fit
-    bool h_nextn_dev_alloc();
-
-    ggml_backend_t backend_from_dev(ggml_backend_dev_t dev) const;
-
     //
     // graph
     //
 
-public:
     uint32_t graph_max_nodes() const;
 
-    // can reuse the llm_graph_result instance of the context (for example to update a memory module)
+    // a graph result that is free between decodes, e.g. for the graph of a memory update
     llm_graph_result * get_gf_res_reserve() const;
 
-    // returns the result of ggml_backend_sched_graph_compute_async execution
+    // starts the computation, the result is that of ggml_backend_sched_graph_compute_async
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
 
-    // reserve a graph with a dummy ubatch of the specified size
+    // reserves the graph of a placeholder ubatch of this size; split_only: no allocation, sizes then
+    // receives the buffer size each backend would need
     ggml_cgraph * graph_reserve(
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
 private:
+    // rows that a graph of this context writes on the device of the model output and that a graph of
+    // another context reads there, ordered by events instead of a synchronization with the host:
+    //   ev_written - recorded by this context after a batch, waited on by the reader
+    //   ev_read    - recorded by the reader after its batch, waited on by this context
+    struct device_rows {
+        ggml_context_ptr        ctx;
+        ggml_backend_buffer_ptr buf;
+        ggml_tensor *           tensor  = nullptr;
+        ggml_backend_dev_t      dev     = nullptr;
+        ggml_backend_t          backend = nullptr;
+
+        ggml_backend_event_ptr ev_written;
+        ggml_backend_event_ptr ev_read;
+        bool written_recorded = false;
+        bool read_recorded    = false;
+
+        // frees the buffer, the events stay
+        void release();
+
+        bool alloc(int64_t n_embd, int64_t n_rows, const char * name, ggml_backend_buffer_type_t buft);
+    };
+
+    struct sched_params {
+        size_t max_nodes  = 0;
+        bool   parallel   = false;
+        bool   op_offload = false;
+    };
+
+    // returns the number of outputs there is room for, 0 if the buffer cannot be allocated
+    uint32_t output_reserve(int32_t n_outputs);
+
+    // applies the pending row swaps that put the outputs in batch order
+    void output_reorder();
+
+    // output row of batch index i, or of the -i-th last output for i < 0; throws if there is none
+    int64_t output_resolve_row(int32_t i) const;
+
+    // async copy of the first n_rows rows of t (n_row floats each) to the rows of dst from row0
+    void extract_rows(ggml_tensor * t, const buffer_view<float> & dst, size_t n_row, int64_t row0, int64_t n_rows);
+
+    // async copy of the embeddings of a ubatch as the pooling type asks: rows from row0, or one vector per sequence
+    void extract_embd(ggml_tensor * t_embd, const llama_ubatch & ubatch, int64_t row0);
+
+    // async copy of the enabled layer inputs to their host buffers, false if there are none
+    bool extract_layer_inputs(const llm_graph_result * res, size_t token_offset, size_t n_tokens);
+
+    float * sampled_row(const buffer_view<float> & rows, const std::vector<uint32_t> & counts, int32_t idx, const char * func, const char * what);
+    size_t  sampled_count(bool has_data, const std::vector<uint32_t> & counts, int32_t idx, const char * func, const char * what, size_t n_default);
+
+    // (re)allocate the device buffers for the settings in cparams, which fall back to host copies on failure
+    void layer_inp_dev_alloc();
+    bool h_nextn_dev_alloc();
+
+    ggml_backend_t backend_from_dev(ggml_backend_dev_t dev) const;
+    bool backends_support_buffer_of(const ggml_tensor * t) const;
+
+    // the result for the next ubatch: one for ubatches with outputs and one for those without
     llm_graph_result * get_gf_res_prev();
+    void reset_gf_res_prev();
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -296,43 +312,22 @@ private:
 
     llm_graph_cb graph_get_cb() const;
 
-    // parameters defining the backend scheduler instance
-    struct sched_params {
-        size_t max_nodes  = 0;
-        bool   parallel   = false;
-        bool   op_offload = false;
-
-        // a scheduler can serve any graph of up to max_nodes nodes
-        bool can_reuse(const sched_params & other) const {
-            return parallel   == other.parallel
-                && op_offload == other.op_offload
-                && max_nodes  <= other.max_nodes;
-        }
-    };
-
-    // create a new backend scheduler with the given parameters, unless the current one can be reused
+    // keeps the current scheduler when it serves these parameters
     void sched_new(const sched_params & params);
 
-    // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
+    // copies only the experts that MUL_MAT_ID selects, and serves the MoE cache
     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
 
-    // ggml_backend_sched realloc callback, counts and traces the graph reallocations of this context
     static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
 
-    // disable auto fused ops (Flash Attention, Gated Delta Net) whose op lands on a device
-    // that differs from the layer it belongs to (usually due to missing backend support)
+    // turns off each fused op left on automatic whose node is scheduled on another device than its layer
     void resolve_fused_ops(const llama_memory_context_i * mctx, uint32_t n_seqs);
 
-    // TODO: read/write lora adapters and cvec
     size_t state_write_data(llama_io_write_i & io);
     size_t state_read_data (llama_io_read_i  & io);
 
     size_t state_seq_write_data(llama_io_write_i & io, llama_seq_id seq_id, llama_state_seq_flags flags);
     size_t state_seq_read_data (llama_io_read_i  & io, llama_seq_id seq_id, llama_state_seq_flags flags);
-
-    //
-    // members
-    //
 
     const llama_model & model;
 
@@ -341,30 +336,20 @@ private:
     llama_adapter_cvec_ptr  cvec;
     llama_adapter_loras_ptr loras;
 
-    llama_cross cross; // TODO: tmp for handling cross-attention - need something better probably
+    llama_cross cross;
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
 
-    // decode output (2-dimensional array: [n_outputs][n_vocab])
-    buffer_view<float> logits = {nullptr, 0};
+    // views into buf_output
+    buffer_view<float> logits     = {nullptr, 0}; // [n_outputs][n_vocab]
+    buffer_view<float> embd       = {nullptr, 0}; // [n_outputs][n_embd_out], pooling type NONE
+    buffer_view<float> embd_nextn = {nullptr, 0}; // [n_outputs or n_tokens][n_embd_out], hidden state before the output norm
+    std::vector<buffer_view<float>> embd_layer_inp; // per layer: [n_tokens][n_embd]
 
-    // embeddings output (2-dimensional array: [n_outputs][n_embd])
-    // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE
-    buffer_view<float> embd = {nullptr, 0};
-
-    // hidden state required by the nextn layers (2-dimensional array: [n_outputs][n_embd])
-    // populated only when cparams.embeddings_nextn is enabled and the model graph
-    // sets llm_graph_result::t_h_nextn
-    buffer_view<float> embd_nextn = {nullptr, 0};
-
-    // host buffers for output layer input embeddings, per layer
-    // populated when cparams.output_layer_inp[il] is true
-    std::vector<buffer_view<float>> embd_layer_inp;
-    std::vector<int32_t> embd_batch_idxs; // extracted index -> original batch index
+    std::vector<int32_t> embd_batch_idxs; // batch index of each row that was extracted per token
 
     struct sampling_info {
-        // !samplers.empty() to check if any samplers are active
         std::map<llama_seq_id, llama_sampler *> samplers;
 
         buffer_view<float>       logits     = {nullptr, 0};
@@ -372,34 +357,27 @@ private:
         buffer_view<float>       probs      = {nullptr, 0};
         buffer_view<llama_token> candidates = {nullptr, 0};
 
+        // values in each output row
         std::vector<uint32_t> logits_count;
         std::vector<uint32_t> probs_count;
         std::vector<uint32_t> candidates_count;
 
-        // optimization
         std::vector<llama_token> token_ids_full_vocab;
     };
 
     sampling_info sampling;
 
-    // sequence embeddings output (map of [n_embd] vectors)
-    // populated only when pooling_type != LLAMA_POOLING_TYPE_NONE
+    // pooled embeddings, pooling type other than NONE
     std::map<llama_seq_id, std::vector<float>> embd_seq;
 
-    // reuse the batch_allocr to avoid unnecessary memory allocations
     std::unique_ptr<llama_batch_allocr> balloc;
 
-    uint32_t n_input_tensors = 0; // number of tensors marked as input during the last graph reserve
-    uint32_t n_outputs = 0; // number of actually-used outputs in the current ubatch or last logical batch
+    uint32_t n_input_tensors = 0; // of the last reserved graph
+    uint32_t n_outputs = 0;       // of the current ubatch, of the batch once it is decoded
 
-    std::vector<int32_t> output_ids; // map batch token positions to ids of the logits and embd buffers
+    std::vector<int32_t> output_ids; // batch index -> output row, -1 if none
 
-    struct swap_info {
-        uint32_t i0;
-        uint32_t i1;
-    };
-
-    std::vector<swap_info> output_swaps;
+    std::vector<std::pair<uint32_t, uint32_t>> output_swaps;
 
     ggml_backend_sched_ptr sched;
 
@@ -407,12 +385,11 @@ private:
 
     bool sched_need_reserve = true;
 
-    // whether the reserve graph has a logits tensor, set in sched_reserve()
-    // true until then, because the first output_reserve() runs before any graph is reserved
+    // of the reserved graph; true before the first reserve, which follows the first output_reserve()
     bool graph_has_logits = true;
 
-    // state of sched_copy_experts, reset before each graph compute
-    struct copy_experts_info {
+    // of sched_copy_experts during one graph computation
+    struct {
         const ggml_tensor *  ids = nullptr;
         std::vector<int32_t> ids_data;
         std::vector<bool>    used;
@@ -422,19 +399,15 @@ private:
             ids_data.clear();
             used.clear();
         }
-    };
+    } copy_experts;
 
-    copy_experts_info copy_experts;
-
-    // graph reallocations during inference where the backend assignments did not change, split by whether the
-    // graph size is the same as the previously scheduled one (unexpected) or different
+    // reallocations of a graph whose backend assignment was unchanged, by same or changed graph size
     int32_t n_reallocs_same = 0;
     int32_t n_reallocs_diff = 0;
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
 
-    // training
     ggml_opt_context_t opt_ctx = nullptr;
 
     ggml_threadpool_t threadpool       = nullptr;
@@ -445,59 +418,30 @@ private:
 
     std::vector<std::pair<ggml_backend_t, ggml_backend_set_n_threads_t>> set_n_threads_fns;
 
-    // pointers and buffer types used for the compute buffer of each backend
+    // per backend, for the compute buffers
     std::vector<ggml_backend_t>             backend_ptrs;
     std::vector<ggml_backend_buffer_type_t> backend_buft;
-    std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
+    std::vector<size_t>                     backend_buf_exp_size;
 
-    // Separate arenas give batches with and without outputs distinct CUDA graph cache keys.
     std::array<llm_graph_result_ptr, 2> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 
+    // the result of gf_res_prev whose graph is allocated in the scheduler
     llm_graph_result * gf_res_prev_active = nullptr;
 
-    // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
-    // device buffer with enabled layer inputs, [n_layer_inp*n_embd, n_batch], row = batch index
-    ggml_context_ptr        ctx_layer_inp_dev;
-    ggml_backend_buffer_ptr buf_layer_inp_dev;
-    ggml_tensor *           layer_inp_dev = nullptr;
-    ggml_backend_dev_t      layer_inp_dev_dev = nullptr;
-    ggml_backend_t          layer_inp_backend = nullptr;
+    device_rows layer_inp; // [n_layer_inp*n_embd, n_batch], row = batch index
+    device_rows h_nextn;   // [n_embd_out, n_batch + n_seq_max], row n_batch + s is set by the host for sequence s
 
-    // ordering with the reader context (no host sync):
-    //   written - recorded by this context after the batch, waited on by the reader
-    //   read    - recorded by the reader after it consumed the rows, waited on by this context
-    ggml_backend_event_ptr ev_layer_inp_written;
-    ggml_backend_event_ptr ev_layer_inp_read;
-    bool ev_layer_inp_read_recorded = false;
-
-    // device buffer with the h_nextn rows, F32 [n_embd_out, n_batch + n_seq_max]:
-    // row r < n_batch is the token at batch index r of the last decode, row n_batch + s is set by the host for seq s
-    // ordered with the reader context like the layer input buffer
-    ggml_context_ptr        ctx_h_nextn_dev;
-    ggml_backend_buffer_ptr buf_h_nextn_dev;
-    ggml_tensor *           h_nextn_dev = nullptr;
-    ggml_backend_dev_t      h_nextn_dev_dev = nullptr;
-    ggml_backend_t          h_nextn_backend = nullptr;
-    ggml_backend_event_ptr  ev_h_nextn_written;
-    ggml_backend_event_ptr  ev_h_nextn_read;
-    bool ev_h_nextn_written_recorded = false;
-    bool ev_h_nextn_read_recorded    = false;
-
-    // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;
 
     bool has_evaluated_once = false;
 
-    // env: LLAMA_GRAPH_REUSE_DISABLE
-    bool graph_reuse_disable = false;
+    bool graph_reuse_disable = false; // env LLAMA_GRAPH_REUSE_DISABLE
 
-    // true after the prism.hadamard coverage check passes on a reserved graph
     bool hadamard_verified = false;
 
-    // perf
     mutable int64_t t_start_us  = 0;
     mutable int64_t t_load_us   = 0;
     mutable int64_t t_p_eval_us = 0;
@@ -506,8 +450,8 @@ private:
     mutable int64_t t_compute_start_us = 0;
     mutable int64_t n_queued_tokens    = 0;
 
-    mutable int32_t n_p_eval = 0; // number of tokens in eval calls for the prompt (with batch size > 1)
-    mutable int32_t n_eval   = 0; // number of eval calls
+    mutable int32_t n_p_eval = 0; // tokens of the batches of more than one token
+    mutable int32_t n_eval   = 0; // batches of one token
 
-    mutable int32_t n_reused = 0; // number of times the previous graph was reused
+    mutable int32_t n_reused = 0; // graphs
 };

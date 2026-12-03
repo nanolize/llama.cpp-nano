@@ -2,17 +2,22 @@
 #include "llama-model.h"
 #include "llama-model-loader.h"
 #include "llama-ext.h"
-#include "llama-quant.h"
+
+#include "gguf.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <initializer_list>
+#include <limits>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <optional>
@@ -23,220 +28,216 @@
 #include <unordered_map>
 #include <unordered_set>
 
-// result of parsing --tensor-type option
-// (changes to this struct must be reflected in tools/quantize/quantize.cpp)
-struct tensor_type_option {
-    std::string name;
-    ggml_type   type = GGML_TYPE_COUNT;
+#define FT(id) LLAMA_FTYPE_MOSTLY_##id
+
+using side_data  = std::unordered_map<std::string, std::vector<float>>;
+using weight_ptr = const llama_model_loader::llama_tensor_weight *;
+
+enum tensor_role {
+    ROLE_TOKEN_EMBD,
+    ROLE_ATTN_Q,
+    ROLE_ATTN_V,
+    ROLE_ATTN_K,
+    ROLE_ATTN_QKV,
+    ROLE_ATTN_KV_B,
+    ROLE_ATTN_OUTPUT,
+    ROLE_ATTN_GATE,
+    ROLE_FFN_UP,
+    ROLE_FFN_GATE,
+    ROLE_FFN_DOWN,
+    ROLE_FFN_LATENT,
+    ROLE_OUTPUT,
+    ROLE_OTHER,
 };
 
-// tensor categorization - used to avoid repeated string matching in quantization logic.
-// this is different from LLM_TN - we want broad categories, not specific tensor names per arch.
-enum tensor_category {
-    TENSOR_CATEGORY_TOKEN_EMBD,
-    TENSOR_CATEGORY_ATTENTION_Q,
-    TENSOR_CATEGORY_ATTENTION_V,
-    TENSOR_CATEGORY_ATTENTION_K,
-    TENSOR_CATEGORY_ATTENTION_QKV,
-    TENSOR_CATEGORY_ATTENTION_KV_B,
-    TENSOR_CATEGORY_ATTENTION_OUTPUT,
-    TENSOR_CATEGORY_ATTENTION_GATE,
-    TENSOR_CATEGORY_FFN_UP,
-    TENSOR_CATEGORY_FFN_GATE,
-    TENSOR_CATEGORY_FFN_DOWN,
-    TENSOR_CATEGORY_FFN_LATENT,
-    TENSOR_CATEGORY_OUTPUT,
-    TENSOR_CATEGORY_OTHER
-};
-
-// max amount of tensor data kept in memory while quantizing a single tensor
 static const size_t LLAMA_QUANT_MAX_BUF_SIZE = 8ull*1024*1024*1024;
 
-static void zeros(std::ofstream & file, const size_t n) {
-    constexpr char zero = 0;
-    for (size_t i = 0; i < n; ++i) { file.write(& zero, 1); }
+// finds the layer number of a tensor name
+static bool match_blk(const std::string & name, std::smatch & match) {
+    static const std::regex pattern(R"(blk\.(\d+)\.)");
+    return std::regex_search(name, match, pattern);
 }
 
+template <typename T>
+static bool is_in(T value, std::initializer_list<T> set) {
+    return std::find(set.begin(), set.end(), value) != set.end();
+}
+
+static bool has_any(const std::string & name, std::initializer_list<const char *> parts) {
+    return std::any_of(parts.begin(), parts.end(), [&](const char * part) { return name.find(part) != std::string::npos; });
+}
+
+static bool starts_with(const std::string & name, const char * prefix) {
+    return name.rfind(prefix, 0) == 0;
+}
+
+static void write_zeros(std::ofstream & file, size_t n) {
+    const std::vector<char> zeros(n);
+    file.write(zeros.data(), n);
+}
+
+// The name of a tensor after the layers in prune are removed and the later ones renumbered: empty for a pruned layer.
+// mapped records old layer -> new number ("" when pruned), next_id is the next free number.
 static std::string remap_layer(const std::string & orig_name, const std::vector<int> & prune, std::map<int, std::string> & mapped, int & next_id) {
-    if (prune.empty()) { return orig_name; }
-
-    static const std::regex pattern(R"(blk\.(\d+)\.)");
-    if (std::smatch match; std::regex_search(orig_name, match, pattern)) {
-        const int blk = std::stoi(match[1]);
-        std::string new_name = orig_name;
-
-        if (mapped.count(blk)) {
-            // Already mapped, do nothing
-        } else if (std::find(prune.begin(), prune.end(), blk) != prune.end()) {
-            mapped[blk] = "";
-        } else if (blk < prune.front()) {
-            mapped[blk] = std::to_string(blk);
-            next_id = blk + 1;
-        } else {
-            mapped[blk] = std::to_string(next_id);
-            ++next_id;
-        }
-
-        return mapped[blk].empty() ? mapped[blk] : new_name.replace(match.position(1), match.length(1), mapped[blk]);
+    std::smatch match;
+    if (prune.empty() || !match_blk(orig_name, match)) {
+        return orig_name;
     }
 
-    return orig_name;
+    const int blk = std::stoi(match[1]);
+    auto it = mapped.find(blk);
+    if (it == mapped.end()) {
+        std::string id;
+        if (std::find(prune.begin(), prune.end(), blk) == prune.end()) {
+            if (blk < prune.front()) {
+                next_id = blk;
+            }
+            id = std::to_string(next_id++);
+        }
+        it = mapped.emplace(blk, id).first;
+    }
+
+    return it->second.empty() ? "" : std::string(orig_name).replace(match.position(1), match.length(1), it->second);
 }
 
+// the name a renumbered tensor had in the input file, which is the one the imatrix knows
 static std::string remap_imatrix(const std::string & orig_name, const std::map<int, std::string> & mapped) {
-    if (mapped.empty()) { return orig_name; }
-
-    static const std::regex pattern(R"(blk\.(\d+)\.)");
-    if (std::smatch match; std::regex_search(orig_name, match, pattern)) {
-        const std::string blk(match[1]);
-        std::string new_name = orig_name;
-
-        for (const auto & p : mapped) {
-            if (p.second == blk) { return new_name.replace(match.position(1), match.length(1), std::to_string(p.first)); }
-        }
-
-        GGML_ABORT("\n%s: imatrix mapping error for %s\n", __func__, orig_name.c_str());
+    std::smatch match;
+    if (mapped.empty() || !match_blk(orig_name, match)) {
+        return orig_name;
     }
 
-    return orig_name;
+    for (const auto & [old_blk, new_id] : mapped) {
+        if (new_id == match[1]) {
+            return std::string(orig_name).replace(match.position(1), match.length(1), std::to_string(old_blk));
+        }
+    }
+
+    GGML_ABORT("\n%s: imatrix mapping error for %s\n", __func__, orig_name.c_str());
 }
 
-// helper functions for tensor name matching
 static bool tensor_name_match_token_embd(const char * tensor_name) {
-    return std::strcmp(tensor_name, "token_embd.weight") == 0 ||
-           std::strcmp(tensor_name, "per_layer_token_embd.weight") == 0;
+    return std::strcmp(tensor_name, "token_embd.weight") == 0 || std::strcmp(tensor_name, "per_layer_token_embd.weight") == 0;
 }
 
 static bool tensor_name_match_output_weight(const char * tensor_name) {
     return std::strcmp(tensor_name, "output.weight") == 0;
 }
 
-// layers sharing the kv cache of an earlier layer never run their own attn_k/attn_v
-static bool tensor_name_match_unused_kv(const std::string & tensor_name, const int n_unused_from) {
-    if (n_unused_from < 0) { return false; }
-
+// attn_k and attn_v of the layers from n_unused_from on, which read the kv cache of an earlier layer
+static bool tensor_name_match_unused_kv(const std::string & tensor_name, int n_unused_from) {
     static const std::regex pattern(R"(^blk\.(\d+)\.attn_[kv]\.weight$)");
-    if (std::smatch match; std::regex_match(tensor_name, match, pattern)) {
-        return std::stoi(match[1]) >= n_unused_from;
+    std::smatch match;
+    return n_unused_from >= 0 && std::regex_match(tensor_name, match, pattern) && std::stoi(match[1]) >= n_unused_from;
+}
+
+static tensor_role tensor_get_role(const std::string & tensor_name) {
+    if (tensor_name_match_output_weight(tensor_name.c_str())) {
+        return ROLE_OUTPUT;
+    }
+    if (tensor_name_match_token_embd(tensor_name.c_str())) {
+        return ROLE_TOKEN_EMBD;
     }
 
-    return false;
+    // the first match decides; attn_qkv_gate is [attn_qkv | attn_gate] in one weight
+    static const std::pair<const char *, tensor_role> roles[] = {
+        { "attn_qkv.weight",      ROLE_ATTN_QKV    },
+        { "attn_qkv_gate.weight", ROLE_ATTN_QKV    },
+        { "attn_kv_b.weight",     ROLE_ATTN_KV_B   },
+        { "attn_v.weight",        ROLE_ATTN_V      },
+        { "attn_k.weight",        ROLE_ATTN_K      },
+        { "attn_q.weight",        ROLE_ATTN_Q      },
+        { "attn_output.weight",   ROLE_ATTN_OUTPUT },
+        { "ffn_up",               ROLE_FFN_UP      },
+        { "ffn_gate",             ROLE_FFN_GATE    },
+        { "ffn_latent",           ROLE_FFN_LATENT  },
+        { "attn_gate.weight",     ROLE_ATTN_GATE   },
+        { "ffn_down",             ROLE_FFN_DOWN    },
+    };
+    for (const auto & [part, role] : roles) {
+        if (tensor_name.find(part) != std::string::npos) {
+            return role;
+        }
+    }
+    return ROLE_OTHER;
 }
 
-// tensor categorization for quantization
-static tensor_category tensor_get_category(const std::string & tensor_name) {
-    if (tensor_name_match_output_weight(tensor_name.c_str()))           { return TENSOR_CATEGORY_OUTPUT; }
-    if (tensor_name_match_token_embd(tensor_name.c_str()))              { return TENSOR_CATEGORY_TOKEN_EMBD; }
-    // attn_qkv_gate is [attn_qkv | attn_gate] in one weight, the qkv rows decide its type
-    if (tensor_name.find("attn_qkv.weight") != std::string::npos || tensor_name.find("attn_qkv_gate.weight") != std::string::npos) { return TENSOR_CATEGORY_ATTENTION_QKV; }
-    if (tensor_name.find("attn_kv_b.weight") != std::string::npos)   { return TENSOR_CATEGORY_ATTENTION_KV_B; }
-    if (tensor_name.find("attn_v.weight") != std::string::npos)      { return TENSOR_CATEGORY_ATTENTION_V; }
-    if (tensor_name.find("attn_k.weight") != std::string::npos)      { return TENSOR_CATEGORY_ATTENTION_K; }
-    if (tensor_name.find("attn_q.weight") != std::string::npos)      { return TENSOR_CATEGORY_ATTENTION_Q; }
-    if (tensor_name.find("attn_output.weight") != std::string::npos) { return TENSOR_CATEGORY_ATTENTION_OUTPUT; }
-    if (tensor_name.find("ffn_up") != std::string::npos)             { return TENSOR_CATEGORY_FFN_UP; }
-    if (tensor_name.find("ffn_gate") != std::string::npos)           { return TENSOR_CATEGORY_FFN_GATE; }
-    if (tensor_name.find("ffn_latent") != std::string::npos)         { return TENSOR_CATEGORY_FFN_LATENT; }
-    if (tensor_name.find("attn_gate.weight") != std::string::npos)   { return TENSOR_CATEGORY_ATTENTION_GATE; }
-    if (tensor_name.find("ffn_down") != std::string::npos)           { return TENSOR_CATEGORY_FFN_DOWN; }
-
-    return TENSOR_CATEGORY_OTHER;
+static bool role_is_attn_v(tensor_role role) {
+    return role == ROLE_ATTN_V || role == ROLE_ATTN_QKV || role == ROLE_ATTN_KV_B;
 }
 
-// check if tensor is a MoE expert tensor (used by GGML_OP_MUL_MAT_ID)
-static bool tensor_is_expert(const std::string & tensor_name) {
-    return tensor_name.find("_exps.")   != std::string::npos ||
-           tensor_name.find("_chexps.") != std::string::npos;
-}
-
-// check if category is for attention-v-like tensors (more sensitive to quantization)
-static bool category_is_attn_v(const tensor_category cat) {
-    return cat == TENSOR_CATEGORY_ATTENTION_V || cat == TENSOR_CATEGORY_ATTENTION_QKV || cat == TENSOR_CATEGORY_ATTENTION_KV_B;
-}
-
-// quantization state
 struct quantize_state_impl {
     const llama_model                 & model;
     const llama_model_quantize_params * params;
 
-    int n_attention_wv = 0;
-    int n_ffn_down     = 0;
-    int n_ffn_gate     = 0;
-    int n_ffn_up       = 0;
-    int i_attention_wv = 0;
-    int i_ffn_down     = 0;
-    int i_ffn_gate     = 0;
-    int i_ffn_up       = 0;
+    // the n_ are totals, the i_ count the tensors of that role seen so far
+    int n_attention_wv = 0, n_ffn_down = 0, n_ffn_gate = 0, n_ffn_up = 0;
+    int i_attention_wv = 0, i_ffn_down = 0, i_ffn_gate = 0, i_ffn_up = 0;
     int n_fallback     = 0;
+
     bool has_imatrix = false;
 
-    // used to figure out if a model has tied embeddings (tok_embd shares weights with output)
-    bool has_tied_embeddings = true; // assume tied until we see output.weight
-    bool has_activations = false;
+    // token_embd is also the output matrix: true until an output.weight is seen
+    bool has_tied_embeddings = true;
 
-    // tensor type override patterns (compiled once, queried via tensor_type_override_for())
-    struct tensor_type_pattern {
+    struct type_pattern {
         std::string pattern;
         std::regex  regex;
         ggml_type   type;
     };
+    std::vector<type_pattern> tensor_type_patterns; // params->tt_overrides
 
-    std::vector<tensor_type_pattern> tensor_type_patterns;
-    std::array<bool, GGML_TYPE_COUNT> ignored_types{};
+    std::array<bool, GGML_TYPE_COUNT> ignored_types{}; // params->target_exclude
     bool has_ignored_types = false;
 
     quantize_state_impl(const llama_model & model, const llama_model_quantize_params * params) : model(model), params(params) {
-        // compile regex patterns once - they are expensive
-        if (params->tt_overrides) {
-            for (const auto * o = params->tt_overrides; o->pattern != nullptr; o++) {
-                tensor_type_patterns.push_back({o->pattern, std::regex(o->pattern), o->type});
-            }
+        for (const auto * o = params->tt_overrides; o && o->pattern; o++) {
+            tensor_type_patterns.push_back({ o->pattern, std::regex(o->pattern), o->type });
         }
-
-        if (params->target_exclude) {
-            for (const auto * t = params->target_exclude; * t != GGML_TYPE_COUNT; t++) {
-                if (* t >= 0 && * t < GGML_TYPE_COUNT) {
-                    ignored_types[*t] = true;
-                    has_ignored_types = true;
-                }
+        for (const auto * t = params->target_exclude; t && *t != GGML_TYPE_COUNT; t++) {
+            if (*t >= 0 && *t < GGML_TYPE_COUNT) {
+                ignored_types[*t] = has_ignored_types = true;
             }
         }
     }
+
+    // the type of the first tt_overrides pattern found in the name, or GGML_TYPE_COUNT
+    ggml_type type_override(const char * tensor_name) const {
+        for (const auto & p : tensor_type_patterns) {
+            if (std::regex_search(tensor_name, p.regex)) {
+                return p.type;
+            }
+        }
+        return GGML_TYPE_COUNT;
+    }
+
+    void count_roles(std::vector<struct tensor_metadata> & metadata);
 };
 
-// the --tensor-type override for the tensor or GGML_TYPE_COUNT if none
-static ggml_type tensor_type_override_for(const quantize_state_impl & qs, const char * tensor_name) {
-    if (qs.tensor_type_patterns.empty()) { return GGML_TYPE_COUNT; }
+struct tensor_metadata {
+    std::string name;
+    ggml_type   target_type;
+    tensor_role role;
+    std::string remapped_imatrix_name;
+    bool        allows_quantization;
+    bool        requires_imatrix;
+};
 
-    const std::string name(tensor_name);
-    for (const auto & p : qs.tensor_type_patterns) {
-        if (std::regex_search(name, p.regex)) { return p.type; }
+void quantize_state_impl::count_roles(std::vector<tensor_metadata> & metadata) {
+    for (auto & tm : metadata) {
+        tm.role = tensor_get_role(tm.name);
+        n_attention_wv += role_is_attn_v(tm.role);
+        if (tm.role == ROLE_OUTPUT) {
+            has_tied_embeddings = false;
+        }
     }
-
-    return GGML_TYPE_COUNT;
+    n_ffn_down = n_ffn_gate = n_ffn_up = (int) model.hparams.n_layer_all;
 }
 
-// per-tensor metadata, computed in the preliminary loop and used in the main loop
-struct tensor_metadata {
-    std::string     name;
-    ggml_type       target_type;
-    tensor_category category;
-    std::string     remapped_imatrix_name;
-    bool            allows_quantization;
-    bool            requires_imatrix;
-};
-
-// dequantization
-static void llama_tensor_dequantize_impl(ggml_type type,
-    const void * data,
-    float * f32_output,
-    std::vector<std::thread> & workers,
-    const size_t nelements,
-    const int nthread
-) {
-    const ggml_type_traits * qtype = ggml_get_type_traits(type);
+static void llama_tensor_dequantize_impl(ggml_type type, const void * data, float * f32_output, size_t nelements, int nthread) {
+    const auto to_float = ggml_get_type_traits(type)->to_float;
     if (ggml_is_quantized(type) || ggml_needs_scale(type)) {
-        if (qtype->to_float == nullptr) {
+        if (to_float == nullptr) {
             throw std::runtime_error(format("type %s unsupported for integer quantization: no dequantization available", ggml_type_name(type)));
         }
     } else if (type != GGML_TYPE_F16 && type != GGML_TYPE_BF16) {
@@ -244,528 +245,359 @@ static void llama_tensor_dequantize_impl(ggml_type type,
     }
 
     if (nthread < 2) {
-        if (type == GGML_TYPE_F16) { ggml_fp16_to_fp32_row((const ggml_fp16_t *)data, f32_output, nelements); }
-        else if (type == GGML_TYPE_BF16) { ggml_bf16_to_fp32_row((const ggml_bf16_t *)data, f32_output, nelements); }
-        else if (ggml_is_quantized(type) || ggml_needs_scale(type)) { qtype->to_float(data, f32_output, nelements); }
-        else { GGML_ABORT("fatal error"); }
-
+        to_float(data, f32_output, nelements);
         return;
     }
 
-    size_t block_size;
-    if (type == GGML_TYPE_F16 || type == GGML_TYPE_BF16) { block_size = 1; }
-    else { block_size = (size_t)ggml_blck_size(type); }
-
-    const size_t block_size_bytes = ggml_type_size(type);
-
+    const size_t block_size = ggml_blck_size(type);
     GGML_ASSERT(nelements % block_size == 0);
     const size_t nblocks = nelements / block_size;
-    const size_t blocks_per_thread = nblocks / nthread;
-    const size_t spare_blocks = nblocks - (blocks_per_thread * nthread); // if blocks aren't divisible by thread count
 
-    size_t in_buff_offs = 0;
-    size_t out_buff_offs = 0;
-
-    for (int tnum = 0; tnum < nthread; tnum++) {
-        const size_t thr_blocks = blocks_per_thread + (tnum == nthread - 1 ? spare_blocks : 0); // num blocks for this thread
-        size_t thr_elems = thr_blocks * block_size; // number of elements for this thread
-        const size_t thr_block_bytes = thr_blocks * block_size_bytes; // number of input bytes for this thread
-
-        auto compute = [qtype] (ggml_type typ, const uint8_t * inbuf, float * outbuf, int nels) {
-            if (typ == GGML_TYPE_F16) { ggml_fp16_to_fp32_row((const ggml_fp16_t *)inbuf, outbuf, nels); }
-            else if (typ == GGML_TYPE_BF16) { ggml_bf16_to_fp32_row((const ggml_bf16_t *)inbuf, outbuf, nels); }
-            else { qtype->to_float(inbuf, outbuf, nels); }
-        };
-        workers.emplace_back(compute, type, (const uint8_t *) data + in_buff_offs, f32_output + out_buff_offs, thr_elems);
-        in_buff_offs += thr_block_bytes;
-        out_buff_offs += thr_elems;
+    std::vector<std::thread> workers;
+    for (int i = 0; i < nthread; i++) {
+        const size_t first = nblocks / nthread * i;
+        const size_t count = i == nthread - 1 ? nblocks - first : nblocks / nthread;
+        workers.emplace_back(to_float, (const uint8_t *) data + first * ggml_type_size(type), f32_output + first * block_size, count * block_size);
     }
-    for (auto & w : workers) { w.join(); }
-    workers.clear();
+    for (auto & w : workers) {
+        w.join();
+    }
 }
 
-// do we allow this tensor to be quantized?
 static bool tensor_allows_quantization(const llama_model_quantize_params * params, llm_arch arch, const ggml_tensor * tensor) {
-    if (params->only_copy) { return false; }
-
-    // quantize only 2D+ tensors (matrices, experts, conv kernels)
-    if (ggml_n_dims(tensor) < 2) { return false; }
+    if (params->only_copy || ggml_n_dims(tensor) < 2) {
+        return false;
+    }
 
     const std::string name = ggml_get_name(tensor);
 
-    // ends with 'weight'?
-    bool quantize = name.rfind("weight") == name.size() - 6;
-
-    // do not quantize norm tensors
-    quantize &= name.find("_norm.weight") == std::string::npos;
-
-    quantize &= params->quantize_output_tensor || name != "output.weight";
-
-    // do not quantize expert gating tensors
-    quantize &= name.find("ffn_gate_inp.weight") == std::string::npos;
-
-    // do not quantize the i32 token-id -> expert-id routing table (DeepSeek-V4)
-    quantize &= name.find("ffn_gate_tid2eid.weight") == std::string::npos;
-
-    // Engram gate is an elementwise weight (ggml_mul), not a matmul operand
-    quantize &= name.find("engram_gate.weight") == std::string::npos;
-
-    // hy_v4_flash: these are ggml_add operands
-    if (arch == LLM_ARCH_HY_V4_FLASH) {
-        quantize &= name.find("engram_kv_b.weight")            == std::string::npos;
-        quantize &= name.find("engram_hc_scale.weight")        == std::string::npos;
-        quantize &= name.find("indexer_compressor_ape.weight") == std::string::npos;
+    // weights only; for a name of 5 characters without "weight" both sides wrap to npos, as they always did
+    if (name.rfind("weight") != name.size() - 6) {
+        return false;
+    }
+    if (name == "output.weight" && !params->quantize_output_tensor) {
+        return false;
+    }
+    if (name == LLM_TN(arch)(LLM_TENSOR_POS_EMBD, "weight") || name == LLM_TN(arch)(LLM_TENSOR_TOKEN_TYPES, "weight")) {
+        return false;
     }
 
-    // these are very small (e.g. 4x4)
-    quantize &= name.find("altup")  == std::string::npos;
-    quantize &= name.find("laurel") == std::string::npos;
-
-    // these are not too big so keep them as it is
-    quantize &= name.find("per_layer_model_proj") == std::string::npos;
-
-    // limite: very small gates and dense connection mixers
-    if (arch == LLM_ARCH_LIMITE) {
-        quantize &= name.find("attn_gate.weight")    == std::string::npos;
-        quantize &= name.find("attn_ve_gate.weight") == std::string::npos;
-        quantize &= name.find("mudd_")               == std::string::npos;
+    if (has_any(name, {
+            "_norm.weight", "ffn_gate_inp.weight", "ffn_gate_tid2eid.weight", "engram_gate.weight",
+            "altup", "laurel", "per_layer_model_proj",
+            "ssm_conv1d", "shortconv.conv.weight", "conv2d_spatial.weight", "conv_dw",
+            "indexer.k_proj.weight", "indexer.q_proj.weight",
+            "time_mix_first.weight", "time_mix_w0.weight", "time_mix_w1.weight", "time_mix_w2.weight",
+            "time_mix_v0.weight", "time_mix_v1.weight", "time_mix_v2.weight",
+            "time_mix_a0.weight", "time_mix_a1.weight", "time_mix_a2.weight",
+            "time_mix_g1.weight", "time_mix_g2.weight",
+            "time_mix_decay_w1.weight", "time_mix_decay_w2.weight", "time_mix_lerp_fused.weight",
+            "attn_rel_b.weight",
+            ".position_embd", "sam.pos_embd", "sam.neck.", "sam.net_", ".rel_pos", ".patch_embd", ".patch_merger",
+            "a.rvq.codebook", "mm.a.code_embd" })) {
+        return false;
+    }
+    if (starts_with(name, "a.conv1d.") || starts_with(name, "a.gen.wav.quant.")) {
+        return false;
     }
 
-    // inkling2: short conv kernels, clip scales, residual mix queries, the relative bias projection and the loop tensors
-    if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
-        quantize &= name.find("_conv.weight")         == std::string::npos;
-        quantize &= name.find("_clip.weight")         == std::string::npos;
-        quantize &= name.find("_res_query.weight")    == std::string::npos;
-        quantize &= name.find("attn_rel_bias.weight") == std::string::npos;
-        quantize &= name.find(".loop_")               == std::string::npos;
-    }
-
-    // zaya1: the top-1 router and the grouped conv kernels stay F32
-    if (arch == LLM_ARCH_ZAYA1) {
-        quantize &= name.find("ffn_router_")  == std::string::npos;
-        quantize &= name.find("cca_conv_grp") == std::string::npos;
-    }
-
-    // do not quantize positional embeddings and token types (BERT)
-    quantize &= name != LLM_TN(arch)(LLM_TENSOR_POS_EMBD,    "weight");
-    quantize &= name != LLM_TN(arch)(LLM_TENSOR_TOKEN_TYPES, "weight");
-
-    // do not quantize Mamba/Kimi's small conv1d weights
-    quantize &= name.find("ssm_conv1d") == std::string::npos;
-    quantize &= name.find("shortconv.conv.weight") == std::string::npos;
-
-    // do not quantize LFM3-VL's depthwise conv kernels, CONV_2D_DW takes F32 kernels
-    quantize &= name.find("conv2d_spatial.weight") == std::string::npos;
-
-    // do not quantize LFM3-Audio's encoder convs, depthwise convs and the codec FSQ
-    quantize &= name.rfind("a.conv1d.", 0) != 0;
-    quantize &= name.find("conv_dw") == std::string::npos;
-    quantize &= name.rfind("a.gen.wav.quant.", 0) != 0;
-
-    // do not quantize MiniMax's indexer projection weights, they are tiny
-    quantize &= name.find("indexer.k_proj.weight") == std::string::npos;
-    quantize &= name.find("indexer.q_proj.weight") == std::string::npos;
-
-    // metis16: small control tensors that steer every layer; the stream and hc_ tables (ne[0] = 4) would fall back to F16
-    if (arch == LLM_ARCH_METIS16) {
-        quantize &= name.rfind("depth_mem_", 0) == std::string::npos;
-        quantize &= name.rfind("cont_", 0)      == std::string::npos;
-        quantize &= name.find("stream_embd")    == std::string::npos;
-        quantize &= name.find("attn_pass_lora") == std::string::npos;
-        quantize &= name.find("ffn_exp_embd")   == std::string::npos;
-        quantize &= name.find("hc_")            == std::string::npos;
-    }
-
-    // kimi-k31: the indexer picks the top-k cells, so keep its projections accurate
-    if (arch == LLM_ARCH_KIMI_K31) {
-        quantize &= name.find("indexer.attn_q_b") == std::string::npos;
-        quantize &= name.find("indexer.attn_k")   == std::string::npos;
-        quantize &= name.find("indexer.proj")     == std::string::npos;
-    }
-
-    // glm5-next
-    if (arch == LLM_ARCH_GLM5_NEXT) {
-        quantize &= name.find("hc_")                     == std::string::npos;
-        quantize &= name.find("indexer.attn_q_b")        == std::string::npos;
-        quantize &= name.find("indexer.attn_k")          == std::string::npos;
-        quantize &= name.find("indexer.proj")            == std::string::npos;
-        quantize &= name.find("indexer_compressor_gate") == std::string::npos;
-        quantize &= name.find("indexer_compressor_ape")  == std::string::npos;
-        quantize &= name.find("ssm_f_a.weight")          == std::string::npos;
-        quantize &= name.find("ssm_f_b.weight")          == std::string::npos;
-        quantize &= name.find("ssm_g_a.weight")          == std::string::npos;
-        quantize &= name.find("ssm_g_b.weight")          == std::string::npos;
-        quantize &= name.find("ssm_beta.weight")         == std::string::npos;
-        quantize &= name.find("attn_kv_a_mqa.weight")    == std::string::npos;
-        quantize &= name.find("attn_k_b.weight")         == std::string::npos;
-        quantize &= name.find("attn_v_b.weight")         == std::string::npos;
-    }
-
-    // xing4_0: do not quantize the MHC hyper-connection gate matrices
-    // (the 1D hc_*_base / hc_*_scale tensors are already excluded by the n_dims < 2 rule)
-    if (arch == LLM_ARCH_XING4_0) {
-        quantize &= name.find("hc_") == std::string::npos;
-    }
-
-    // raon1_mini: mHC selectors and small RDA gate projections
-    if (arch == LLM_ARCH_RAON1_MINI) {
-        quantize &= name.find("hc_")             == std::string::npos;
-        quantize &= name.find("ssm_f_a.weight")  == std::string::npos;
-        quantize &= name.find("ssm_f_b.weight")  == std::string::npos;
-        quantize &= name.find("ssm_beta.weight") == std::string::npos;
-        quantize &= name.find("ssm_rda.weight")  == std::string::npos;
-    }
-
-    // the decision head of vllm-decision2 is small and computed in F32
-    if (arch == LLM_ARCH_VLLM_DECISION2) {
-        quantize &= name.compare(0, 9, "decision.") != 0;
-    }
-
-    // do not quantize RWKV's small yet 2D weights
-    quantize &= name.find("time_mix_first.weight") == std::string::npos;
-    quantize &= name.find("time_mix_w0.weight") == std::string::npos;
-    quantize &= name.find("time_mix_w1.weight") == std::string::npos;
-    quantize &= name.find("time_mix_w2.weight") == std::string::npos;
-    quantize &= name.find("time_mix_v0.weight") == std::string::npos;
-    quantize &= name.find("time_mix_v1.weight") == std::string::npos;
-    quantize &= name.find("time_mix_v2.weight") == std::string::npos;
-    quantize &= name.find("time_mix_a0.weight") == std::string::npos;
-    quantize &= name.find("time_mix_a1.weight") == std::string::npos;
-    quantize &= name.find("time_mix_a2.weight") == std::string::npos;
-    quantize &= name.find("time_mix_g1.weight") == std::string::npos;
-    quantize &= name.find("time_mix_g2.weight") == std::string::npos;
-    quantize &= name.find("time_mix_decay_w1.weight") == std::string::npos;
-    quantize &= name.find("time_mix_decay_w2.weight") == std::string::npos;
-    quantize &= name.find("time_mix_lerp_fused.weight") == std::string::npos;
-
-    // do not quantize relative position bias (T5)
-    quantize &= name.find("attn_rel_b.weight") == std::string::npos;
-
-    // do not quantize specific multimodal tensors
-    quantize &= name.find(".position_embd") == std::string::npos;
-    quantize &= name.find("sam.pos_embd")   == std::string::npos;
-    quantize &= name.find("sam.neck.")      == std::string::npos;
-    quantize &= name.find("sam.net_")       == std::string::npos;
-    quantize &= name.find(".rel_pos")       == std::string::npos;
-    quantize &= name.find(".patch_embd")    == std::string::npos;
-    quantize &= name.find(".patch_merger")  == std::string::npos;
-
-    // audio codebook
-    quantize &= name.find("a.rvq.codebook")  == std::string::npos;
-    quantize &= name.find("mm.a.code_embd")  == std::string::npos;
-
-    return quantize;
-}
-
-// mapping from an incompatible target type to its block-size-32 substitute
-static ggml_type fallback_type_for(const ggml_type target_type) {
-    switch (target_type) {
-        // types on the left, block size 256; types on the right, block size 32
-        case GGML_TYPE_IQ1_S:
-        case GGML_TYPE_IQ1_M:
-        case GGML_TYPE_IQ2_XXS:
-        case GGML_TYPE_IQ2_XS:
-        case GGML_TYPE_IQ2_S:
-        case GGML_TYPE_IQ3_XXS:
-        case GGML_TYPE_IQ3_S:
-        case GGML_TYPE_IQ4_XS: return GGML_TYPE_IQ4_NL;
-        case GGML_TYPE_Q2_0:
-        case GGML_TYPE_Q2_K:
-        case GGML_TYPE_Q3_K:
-        case GGML_TYPE_TQ1_0:
-        case GGML_TYPE_TQ2_0:  return GGML_TYPE_Q4_0;
-        case GGML_TYPE_Q4_K:   return GGML_TYPE_Q5_0;
-        case GGML_TYPE_Q5_K:   return GGML_TYPE_Q5_1;
-        case GGML_TYPE_Q6_K:   return GGML_TYPE_Q8_0;
+    switch (arch) {
+        case LLM_ARCH_HY_V4_FLASH:
+            return !has_any(name, { "engram_kv_b.weight", "engram_hc_scale.weight", "indexer_compressor_ape.weight" });
+        case LLM_ARCH_LIMITE:
+            return !has_any(name, { "attn_gate.weight", "attn_ve_gate.weight", "mudd_" });
+        case LLM_ARCH_INKLING2:
+        case LLM_ARCH_INKLING2_LOOP:
+            return !has_any(name, { "_conv.weight", "_clip.weight", "_res_query.weight", "attn_rel_bias.weight", ".loop_" });
+        case LLM_ARCH_ZAYA1:
+            return !has_any(name, { "ffn_router_", "cca_conv_grp" });
+        case LLM_ARCH_METIS16:
+            return !starts_with(name, "depth_mem_") && !starts_with(name, "cont_")
+                && !has_any(name, { "stream_embd", "attn_pass_lora", "ffn_exp_embd", "hc_" });
+        case LLM_ARCH_KIMI_K31:
+            return !has_any(name, { "indexer.attn_q_b", "indexer.attn_k", "indexer.proj" });
+        case LLM_ARCH_GLM5_NEXT:
+            return !has_any(name, {
+                "hc_", "indexer.attn_q_b", "indexer.attn_k", "indexer.proj", "indexer_compressor_gate", "indexer_compressor_ape",
+                "ssm_f_a.weight", "ssm_f_b.weight", "ssm_g_a.weight", "ssm_g_b.weight", "ssm_beta.weight",
+                "attn_kv_a_mqa.weight", "attn_k_b.weight", "attn_v_b.weight" });
+        case LLM_ARCH_XING4_0:
+            return !has_any(name, { "hc_" });
+        case LLM_ARCH_RAON1_MINI:
+            return !has_any(name, { "hc_", "ssm_f_a.weight", "ssm_f_b.weight", "ssm_beta.weight", "ssm_rda.weight" });
+        case LLM_ARCH_VLLM_DECISION2:
+            return !starts_with(name, "decision.");
         default:
-            if (ggml_blck_size(target_type) <= 32) { return GGML_TYPE_COUNT; } // nothing smaller to demote to
-            throw std::runtime_error(format("no tensor type fallback is defined for type %s", ggml_type_name(target_type)));
+            return true;
     }
 }
 
-// incompatible tensor shapes are handled here - fallback to a compatible type
-static ggml_type tensor_type_fallback(quantize_state_impl & qs, const ggml_tensor * t, const ggml_type target_type) {
-    const int64_t ncols = t->ne[0];
-    const int64_t qk_k = ggml_blck_size(target_type);
-    if (ncols % qk_k == 0) { return target_type; } // this tensor's shape is compatible with this quant
-    ++qs.n_fallback;
-    LLAMA_LOG_WARN("warning: %-36s - ncols %6" PRId64 " not divisible by %3" PRId64 " (required for type %7s) ",
-        t->name, ncols, qk_k, ggml_type_name(target_type));
+static bool is_iq_type(ggml_type type) {
+    return is_in(type, { GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
+                         GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS });
+}
 
-    ggml_type fallback_type = fallback_type_for(target_type);
-    if (fallback_type == GGML_TYPE_COUNT || ncols % ggml_blck_size(fallback_type) != 0) {
-        //
-        // the fallback return type is still not compatible for this tensor!
-        //
-        // most likely, this tensor's first dimension is not divisible by 32.
-        // this is very rare. we can either abort the quantization, or
-        // fallback to F16 / F32.
-        //
-        LLAMA_LOG_WARN("(WARNING: must use F16 due to unusual shape) ");
-        fallback_type = GGML_TYPE_F16;
+// the type with blocks of 32 that stands in for a type whose block size does not divide the row,
+// or GGML_TYPE_COUNT when the type has small blocks already
+static ggml_type fallback_type_for(ggml_type target_type) {
+    if (is_iq_type(target_type) && target_type != GGML_TYPE_IQ4_NL) {
+        return GGML_TYPE_IQ4_NL;
     }
-    LLAMA_LOG_WARN("-> falling back to %7s\n", ggml_type_name(fallback_type));
+    if (is_in(target_type, { GGML_TYPE_Q2_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_TQ1_0, GGML_TYPE_TQ2_0 })) {
+        return GGML_TYPE_Q4_0;
+    }
+    static const std::pair<ggml_type, ggml_type> k_quants[] = {
+        { GGML_TYPE_Q4_K, GGML_TYPE_Q5_0 },
+        { GGML_TYPE_Q5_K, GGML_TYPE_Q5_1 },
+        { GGML_TYPE_Q6_K, GGML_TYPE_Q8_0 },
+    };
+    for (const auto & [type, fallback] : k_quants) {
+        if (type == target_type) {
+            return fallback;
+        }
+    }
+    if (ggml_blck_size(target_type) > 32) {
+        throw std::runtime_error(format("no tensor type fallback is defined for type %s", ggml_type_name(target_type)));
+    }
+    return GGML_TYPE_COUNT;
+}
 
-    return fallback_type;
+static ggml_type tensor_type_fallback(quantize_state_impl & qs, const ggml_tensor * t, ggml_type target_type) {
+    const int64_t ncols      = t->ne[0];
+    const int64_t block_size = ggml_blck_size(target_type);
+    if (ncols % block_size == 0) {
+        return target_type;
+    }
+
+    qs.n_fallback++;
+    LLAMA_LOG_WARN("warning: %-36s - ncols %6" PRId64 " not divisible by %3" PRId64 " (required for type %7s) ",
+        t->name, ncols, block_size, ggml_type_name(target_type));
+
+    ggml_type fallback = fallback_type_for(target_type);
+    if (fallback == GGML_TYPE_COUNT || ncols % ggml_blck_size(fallback) != 0) {
+        LLAMA_LOG_WARN("(WARNING: must use F16 due to unusual shape) ");
+        fallback = GGML_TYPE_F16;
+    }
+    LLAMA_LOG_WARN("-> falling back to %7s\n", ggml_type_name(fallback));
+
+    return fallback;
 }
 
 static double bits_per_weight(ggml_type t) {
     return 8.0 * ggml_type_size(t) / ggml_blck_size(t);
 }
 
-// select the target tensor type based on tensor category, ftype, and model arch
-static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type new_type, const ggml_tensor * tensor, llama_ftype ftype, tensor_category category) {
-    const std::string name = ggml_get_name(tensor);
+// The type of a tensor in a file of type ftype, from its role, its layer and the architecture. Advances the i_ counters of qs.
+static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type new_type, const ggml_tensor * tensor, llama_ftype ftype, tensor_role role) {
+    const std::string name    = ggml_get_name(tensor);
+    const llm_arch    arch    = qs.model.arch;
+    const auto      & hparams = qs.model.hparams;
+    const bool        falcon  = arch == LLM_ARCH_FALCON;
+    const bool        gqa4    = hparams.n_gqa() >= 4;
+    const bool        expert8 = hparams.n_expert == 8;
 
-    // TODO: avoid hardcoded tensor names - use the TN_* constants
-    const llm_arch arch = qs.model.arch;
-    auto use_more_bits = [](const int i_layer, const int n_layers) -> bool {
-        return i_layer < n_layers / 8 || i_layer >= 7 * n_layers / 8 || (i_layer - n_layers / 8) % 3 == 2;
+    const auto ft = [ftype](std::initializer_list<llama_ftype> set) {
+        return is_in(ftype, set);
+    };
+    const auto more_bits = [](int i_layer, int n_layers) {
+        return i_layer < n_layers/8 || i_layer >= 7*n_layers/8 || (i_layer - n_layers/8) % 3 == 2;
+    };
+    // the layer of the tensor: the count so far, or with experts, which need not be consecutive, the one in its name
+    const auto layer_of = [&](int i_layer, int n_layer) {
+        if (hparams.n_expert > 1) {
+            if (sscanf(name.c_str(), "blk.%d.", &i_layer) != 1) {
+                throw std::runtime_error(format("Failed to determine layer for tensor %s", name.c_str()));
+            }
+            if (i_layer < 0 || i_layer >= n_layer) {
+                throw std::runtime_error(format("Bad layer %d for tensor %s. Must be in [0, %d)", i_layer, name.c_str(), n_layer));
+            }
+        }
+        return i_layer;
     };
 
-    const int n_expert = std::max(1, (int)qs.model.hparams.n_expert);
-    auto layer_info = [n_expert] (int i_layer, int n_layer, const char * tname) {
-        if (n_expert > 1) {
-            // Experts may not be consecutive and simply dividing i_ffn_down by n_expert does not work,
-            // so we need to parse the tensor name
-            if (sscanf(tname, "blk.%d.", &i_layer) != 1) { throw std::runtime_error(format("Failed to determine layer for tensor %s", tname)); }
-            if (i_layer < 0 || i_layer >= n_layer) { throw std::runtime_error(format("Bad layer %d for tensor %s. Must be in [0, %d)", i_layer, tname, n_layer)); }
-        }
-
-        return std::make_pair(i_layer, n_layer);
-    };
-
-    // by default, for glm5-next, don't let these tensors be quantized below Q8_0
-    if (arch == LLM_ARCH_GLM5_NEXT && (
-        name.find("attn_q_a")      != std::string::npos ||
-        name.find("attn_q_b")      != std::string::npos ||
-        name.find("nextn.eh_proj") != std::string::npos))
-    {
-        switch (new_type) {
-            case GGML_TYPE_F32:
-            case GGML_TYPE_BF16:
-            case GGML_TYPE_F16:
-                break;
-            default:
-                return GGML_TYPE_Q8_0;
-        }
+    if (arch == LLM_ARCH_GLM5_NEXT && has_any(name, { "attn_q_a", "attn_q_b", "nextn.eh_proj" })
+            && !is_in(new_type, { GGML_TYPE_F32, GGML_TYPE_BF16, GGML_TYPE_F16 })) {
+        return GGML_TYPE_Q8_0;
     }
 
-    // raon1_mini: at Q6_K and Q8_0, where the floors below do not apply, keep the MLA latent projections at source precision:
-    // quantizing them costs +5.8% mean KL in Q8_0 for 44 MB. --pure and --tensor-type bypass this, as for the floors
-    if (arch == LLM_ARCH_RAON1_MINI && (ftype == LLAMA_FTYPE_MOSTLY_Q6_K || ftype == LLAMA_FTYPE_MOSTLY_Q8_0) && (
-        name.find("attn_kv_a_mqa.weight") != std::string::npos ||
-        name.find("attn_k_b.weight")      != std::string::npos ||
-        name.find("attn_v_b.weight")      != std::string::npos)) {
+    // the MLA latent projections stay at source precision where the floors at the end do not reach
+    if (arch == LLM_ARCH_RAON1_MINI && ft({ FT(Q6_K), FT(Q8_0) })
+            && has_any(name, { "attn_kv_a_mqa.weight", "attn_k_b.weight", "attn_v_b.weight" })) {
         return tensor->type;
     }
 
-    // bumping to q8_0 is preferred since these tensors are not really big
-    // TODO: nemotron 3 super shares ffn_latent and afmoe, bailingmoe3, dots3note, hy-v4, kimi-k3 and laguna share attn_gate.
-    //       Widening the guard is likely a win there too, but it changes their files, so it wants a perplexity comparison per architecture first.
-    if (arch == LLM_ARCH_MUSE_SPARK && (category == TENSOR_CATEGORY_FFN_LATENT || category == TENSOR_CATEGORY_ATTENTION_GATE)) {
-        if (ggml_is_quantized(new_type) && bits_per_weight(new_type) < bits_per_weight(GGML_TYPE_Q8_0)) { new_type = GGML_TYPE_Q8_0; }
+    if (arch == LLM_ARCH_MUSE_SPARK && (role == ROLE_FFN_LATENT || role == ROLE_ATTN_GATE)
+            && ggml_is_quantized(new_type) && bits_per_weight(new_type) < bits_per_weight(GGML_TYPE_Q8_0)) {
+        new_type = GGML_TYPE_Q8_0;
     }
 
-    // for arches that share the same tensor between the token embeddings and the output,
-    // we quantize the token embeddings with the quantization of the output tensor
-    if (category == TENSOR_CATEGORY_OUTPUT || (qs.has_tied_embeddings && category == TENSOR_CATEGORY_TOKEN_EMBD)) {
-        if (qs.params->output_tensor_type < GGML_TYPE_COUNT) { new_type = qs.params->output_tensor_type; }
-        else {
-            const int64_t nx = tensor->ne[0];
-            const int64_t qk_k = ggml_blck_size(new_type);
+    const bool iq_1_2   = ft({ FT(IQ2_XXS), FT(IQ2_XS), FT(IQ1_S), FT(IQ2_S), FT(IQ2_M), FT(IQ1_M) });
+    const bool iq2_s_m  = ft({ FT(IQ2_S), FT(IQ2_M) });
+    const bool iq3_mid  = ft({ FT(IQ3_XS) }); // IQ3_XS files use IQ3_XXS for the inner layers and for attn_q and attn_k
 
-            if (ftype == LLAMA_FTYPE_MOSTLY_MXFP4_MOE) {
-                new_type = GGML_TYPE_Q8_0;
-            }
-            else if (arch == LLM_ARCH_FALCON || nx % qk_k != 0) {
-                new_type = GGML_TYPE_Q8_0;
-            }
-            else if (ftype == LLAMA_FTYPE_MOSTLY_IQ2_XXS || ftype == LLAMA_FTYPE_MOSTLY_IQ2_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS ||
-                     ftype == LLAMA_FTYPE_MOSTLY_IQ1_S   || ftype == LLAMA_FTYPE_MOSTLY_IQ2_S  || ftype == LLAMA_FTYPE_MOSTLY_IQ2_M   ||
-                     ftype == LLAMA_FTYPE_MOSTLY_IQ1_M) {
-                new_type = GGML_TYPE_Q5_K;
-            }
-            else if (new_type != GGML_TYPE_Q8_0) {
-                new_type = GGML_TYPE_Q6_K;
-            }
-        }
-    } else if (ftype == LLAMA_FTYPE_MOSTLY_MXFP4_MOE) {
-        if (tensor_is_expert(name)) {
-            // MoE   tensors -> MXFP4
-            new_type = GGML_TYPE_MXFP4;
-        } else {
-            // other tensors -> Q8_0
+    if (role == ROLE_OUTPUT || (qs.has_tied_embeddings && role == ROLE_TOKEN_EMBD)) {
+        if (qs.params->output_tensor_type < GGML_TYPE_COUNT) {
+            new_type = qs.params->output_tensor_type;
+        } else if (ft({ FT(MXFP4_MOE) }) || falcon || tensor->ne[0] % ggml_blck_size(new_type) != 0) {
             new_type = GGML_TYPE_Q8_0;
+        } else if (iq_1_2 || ft({ FT(IQ3_XXS) })) {
+            new_type = GGML_TYPE_Q5_K;
+        } else if (new_type != GGML_TYPE_Q8_0) {
+            new_type = GGML_TYPE_Q6_K;
         }
-    } else if (category == TENSOR_CATEGORY_TOKEN_EMBD) {
+    } else if (ft({ FT(MXFP4_MOE) })) {
+        const bool expert = has_any(name, { "_exps.", "_chexps." });
+        new_type = expert ? GGML_TYPE_MXFP4 : GGML_TYPE_Q8_0;
+    } else if (role == ROLE_TOKEN_EMBD) {
         if (qs.params->token_embedding_type < GGML_TYPE_COUNT) {
             new_type = qs.params->token_embedding_type;
-        } else {
-            if (ftype == LLAMA_FTYPE_MOSTLY_IQ2_XXS || ftype == LLAMA_FTYPE_MOSTLY_IQ2_XS ||
-                ftype == LLAMA_FTYPE_MOSTLY_IQ1_S   || ftype == LLAMA_FTYPE_MOSTLY_IQ1_M) {
-                new_type = GGML_TYPE_Q2_K;
-            }
-            else if (ftype == LLAMA_FTYPE_MOSTLY_IQ2_S || ftype == LLAMA_FTYPE_MOSTLY_IQ2_M) {
-                new_type = GGML_TYPE_IQ3_S;
-            }
-            else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS) {
-                new_type = GGML_TYPE_IQ3_S;
-            }
-            else if (ftype == LLAMA_FTYPE_MOSTLY_TQ1_0 || ftype == LLAMA_FTYPE_MOSTLY_TQ2_0 || ftype == LLAMA_FTYPE_MOSTLY_Q2_0) {
-                new_type = GGML_TYPE_Q4_K;
-            }
-        }
-    } else if (ftype == LLAMA_FTYPE_MOSTLY_IQ2_XXS || ftype == LLAMA_FTYPE_MOSTLY_IQ2_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ1_S ||
-               ftype == LLAMA_FTYPE_MOSTLY_IQ2_S || ftype == LLAMA_FTYPE_MOSTLY_IQ2_M    || ftype == LLAMA_FTYPE_MOSTLY_IQ1_M) {
-        if (category_is_attn_v(category)) {
-            if (qs.model.hparams.n_gqa() >= 4 || qs.model.hparams.n_expert >= 4) { new_type = GGML_TYPE_Q4_K; }
-            else { new_type = ftype == LLAMA_FTYPE_MOSTLY_IQ2_S || ftype == LLAMA_FTYPE_MOSTLY_IQ2_M ? GGML_TYPE_IQ3_S : GGML_TYPE_Q2_K; }
-
-            ++qs.i_attention_wv;
-        }
-        else if (qs.model.hparams.n_expert == 8 && category == TENSOR_CATEGORY_ATTENTION_K) { new_type = GGML_TYPE_Q4_K; }
-        else if (category == TENSOR_CATEGORY_FFN_DOWN) {
-            if (qs.i_ffn_down < qs.n_ffn_down/8) {
-                new_type = ftype == LLAMA_FTYPE_MOSTLY_IQ2_S || ftype == LLAMA_FTYPE_MOSTLY_IQ2_M ? GGML_TYPE_IQ3_S : GGML_TYPE_Q2_K;
-            }
-
-            ++qs.i_ffn_down;
-        }
-        else if (category == TENSOR_CATEGORY_ATTENTION_OUTPUT) {
-            if (qs.model.hparams.n_expert == 8) { new_type = GGML_TYPE_Q5_K; }
-            else {
-                if (ftype == LLAMA_FTYPE_MOSTLY_IQ1_S || ftype == LLAMA_FTYPE_MOSTLY_IQ1_M) { new_type = GGML_TYPE_IQ2_XXS; }
-                else if (ftype == LLAMA_FTYPE_MOSTLY_IQ2_S || ftype == LLAMA_FTYPE_MOSTLY_IQ2_M) { new_type = GGML_TYPE_IQ3_S; }
-            }
-        }
-    } else if (category_is_attn_v(category)) {
-        if      (ftype == LLAMA_FTYPE_MOSTLY_Q2_K) { new_type = qs.model.hparams.n_gqa() >= 4 ? GGML_TYPE_Q4_K : GGML_TYPE_Q3_K; }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_Q2_K_S && qs.model.hparams.n_gqa() >= 4) { new_type = GGML_TYPE_Q4_K; }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS) {
-            new_type = qs.model.hparams.n_gqa() >= 4 ? GGML_TYPE_Q4_K : !qs.has_imatrix ? GGML_TYPE_IQ3_S : GGML_TYPE_IQ3_XXS;
-        }
-        else if ((ftype == LLAMA_FTYPE_MOSTLY_IQ3_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_S) && qs.model.hparams.n_gqa() >= 4) { new_type = GGML_TYPE_Q4_K; }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_M) { new_type = GGML_TYPE_Q4_K; }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_M) { new_type = qs.i_attention_wv < 2 ? GGML_TYPE_Q5_K : GGML_TYPE_Q4_K; }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_L) { new_type = GGML_TYPE_Q5_K; }
-        else if ((ftype == LLAMA_FTYPE_MOSTLY_IQ4_NL || ftype == LLAMA_FTYPE_MOSTLY_IQ4_XS) && qs.model.hparams.n_gqa() >= 4) { new_type = GGML_TYPE_Q5_K; }
-        else if ((ftype == LLAMA_FTYPE_MOSTLY_Q4_K_M || ftype == LLAMA_FTYPE_MOSTLY_Q5_K_M) &&
-                use_more_bits(qs.i_attention_wv, qs.n_attention_wv)) { new_type = GGML_TYPE_Q6_K; }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_Q4_K_S && qs.i_attention_wv < 4) { new_type = GGML_TYPE_Q5_K; }
-        if (qs.model.type == LLM_TYPE_70B) {
-            // In the 70B model we have 8 heads sharing the same attn_v weights. As a result, the attn_v.weight tensor is
-            // 8x smaller compared to attn_q.weight. Hence, we can get a nice boost in quantization accuracy with
-            // nearly negligible increase in model size by quantizing this tensor with more bits:
-            if (new_type == GGML_TYPE_Q3_K || new_type == GGML_TYPE_Q4_K) { new_type = GGML_TYPE_Q5_K; }
-        }
-        if (qs.model.hparams.n_expert == 8) {
-            // for the 8-expert model, bumping this to Q8_0 trades just ~128MB
-            // TODO: explore better strategies
-            new_type = GGML_TYPE_Q8_0;
-        }
-
-        ++qs.i_attention_wv;
-    } else if (category == TENSOR_CATEGORY_ATTENTION_K) {
-        if (qs.model.hparams.n_expert == 8) {
-            // TODO: explore better strategies
-            new_type = GGML_TYPE_Q8_0;
-        }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_XS) { new_type = GGML_TYPE_IQ3_XXS; }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS) { new_type = GGML_TYPE_IQ2_S; }
-    } else if (category == TENSOR_CATEGORY_ATTENTION_Q) {
-        if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_XS) { new_type = GGML_TYPE_IQ3_XXS; }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS) { new_type = GGML_TYPE_IQ2_S; }
-    } else if (category == TENSOR_CATEGORY_FFN_DOWN) {
-        auto info = layer_info(qs.i_ffn_down, qs.n_ffn_down, name.c_str());
-        int i_layer = info.first, n_layer = info.second;
-        if (ftype == LLAMA_FTYPE_MOSTLY_Q2_K) { new_type = GGML_TYPE_Q3_K; }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_Q2_K_S) { if (i_layer < n_layer/8) new_type = GGML_TYPE_Q4_K; }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS && !qs.has_imatrix) { new_type = i_layer < n_layer / 8 ? GGML_TYPE_Q4_K : GGML_TYPE_Q3_K; }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_M) {
-            new_type = i_layer < n_layer/16 ? GGML_TYPE_Q5_K
-                     : arch != LLM_ARCH_FALCON || use_more_bits(i_layer, n_layer) ? GGML_TYPE_Q4_K
-                     : GGML_TYPE_Q3_K;
-        }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_M && (i_layer < n_layer / 8 || (qs.model.hparams.n_expert == 8 && use_more_bits(i_layer, n_layer)))) {
+        } else if (ft({ FT(IQ2_XXS), FT(IQ2_XS), FT(IQ1_S), FT(IQ1_M) })) {
+            new_type = GGML_TYPE_Q2_K;
+        } else if (iq2_s_m || ft({ FT(IQ3_XXS) })) {
+            new_type = GGML_TYPE_IQ3_S;
+        } else if (ft({ FT(TQ1_0), FT(TQ2_0), FT(Q2_0) })) {
             new_type = GGML_TYPE_Q4_K;
         }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_L) { new_type = arch == LLM_ARCH_FALCON ? GGML_TYPE_Q4_K : GGML_TYPE_Q5_K; }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_Q4_K_M) {
-            if (arch == LLM_ARCH_FALCON) {
-                new_type = i_layer < n_layer / 16 ? GGML_TYPE_Q6_K : use_more_bits(i_layer, n_layer) ? GGML_TYPE_Q5_K : GGML_TYPE_Q4_K;
-            } else if (use_more_bits(i_layer, n_layer)) { new_type = GGML_TYPE_Q6_K; }
+    } else if (iq_1_2) {
+        const ggml_type more = iq2_s_m ? GGML_TYPE_IQ3_S : GGML_TYPE_Q2_K;
+        if (role_is_attn_v(role)) {
+            new_type = gqa4 || hparams.n_expert >= 4 ? GGML_TYPE_Q4_K : more;
+            qs.i_attention_wv++;
+        } else if (expert8 && role == ROLE_ATTN_K) {
+            new_type = GGML_TYPE_Q4_K;
+        } else if (role == ROLE_FFN_DOWN) {
+            if (qs.i_ffn_down < qs.n_ffn_down/8) {
+                new_type = more;
+            }
+            qs.i_ffn_down++;
+        } else if (role == ROLE_ATTN_OUTPUT) {
+            if (expert8) {
+                new_type = GGML_TYPE_Q5_K;
+            } else if (ft({ FT(IQ1_S), FT(IQ1_M) })) {
+                new_type = GGML_TYPE_IQ2_XXS;
+            } else if (iq2_s_m) {
+                new_type = GGML_TYPE_IQ3_S;
+            }
         }
-        else if (i_layer < n_layer / 8 && (ftype == LLAMA_FTYPE_MOSTLY_IQ4_NL || ftype == LLAMA_FTYPE_MOSTLY_IQ4_XS) && !qs.has_imatrix) {
+    } else if (role_is_attn_v(role)) {
+        const int i_wv = qs.i_attention_wv++;
+        if (ft({ FT(Q2_K) })) {
+            new_type = gqa4 ? GGML_TYPE_Q4_K : GGML_TYPE_Q3_K;
+        } else if (ft({ FT(Q2_K_S) }) && gqa4) {
+            new_type = GGML_TYPE_Q4_K;
+        } else if (ft({ FT(IQ3_XXS) })) {
+            new_type = gqa4 ? GGML_TYPE_Q4_K : qs.has_imatrix ? GGML_TYPE_IQ3_XXS : GGML_TYPE_IQ3_S;
+        } else if (ft({ FT(IQ3_XS), FT(IQ3_S) }) && gqa4) {
+            new_type = GGML_TYPE_Q4_K;
+        } else if (ft({ FT(IQ3_M) })) {
+            new_type = GGML_TYPE_Q4_K;
+        } else if (ft({ FT(Q3_K_M) })) {
+            new_type = i_wv < 2 ? GGML_TYPE_Q5_K : GGML_TYPE_Q4_K;
+        } else if (ft({ FT(Q3_K_L) })) {
+            new_type = GGML_TYPE_Q5_K;
+        } else if (ft({ FT(IQ4_NL), FT(IQ4_XS) }) && gqa4) {
+            new_type = GGML_TYPE_Q5_K;
+        } else if (ft({ FT(Q4_K_M), FT(Q5_K_M) }) && more_bits(i_wv, qs.n_attention_wv)) {
+            new_type = GGML_TYPE_Q6_K;
+        } else if (ft({ FT(Q4_K_S) }) && i_wv < 4) {
             new_type = GGML_TYPE_Q5_K;
         }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_Q5_K_M && use_more_bits(i_layer, n_layer)) { new_type = GGML_TYPE_Q6_K; }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_Q4_K_S && arch != LLM_ARCH_FALCON && i_layer < n_layer/8) { new_type = GGML_TYPE_Q5_K; }
-        else if ((ftype == LLAMA_FTYPE_MOSTLY_Q4_0 || ftype == LLAMA_FTYPE_MOSTLY_Q5_0) && qs.has_imatrix && i_layer < n_layer / 8) {
-            // Safeguard against instability in the initial ffn_down layers, which can occur with Q4_0/Q5_0 quantization even when an imatrix is used.
-            // The rationale is two-fold: first, to guarantee that the resulting quantization remains consistent with the pre-imatrix state,
-            // and second, because Q4_1/Q5_1 tend to exhibit instability in ffn_down layers without an imatrix.
-            new_type = ftype == LLAMA_FTYPE_MOSTLY_Q4_0 ? GGML_TYPE_Q4_1 : GGML_TYPE_Q5_1;
+        // 8 heads share one attn_v in the 70B model, so it is 8 times smaller than attn_q: more bits cost little there
+        if (qs.model.type == LLM_TYPE_70B && is_in(new_type, { GGML_TYPE_Q3_K, GGML_TYPE_Q4_K })) {
+            new_type = GGML_TYPE_Q5_K;
         }
+        if (expert8) {
+            new_type = GGML_TYPE_Q8_0;
+        }
+    } else if (role == ROLE_ATTN_K || role == ROLE_ATTN_Q) {
+        if (expert8 && role == ROLE_ATTN_K) {
+            new_type = GGML_TYPE_Q8_0;
+        } else if (iq3_mid) {
+            new_type = GGML_TYPE_IQ3_XXS;
+        } else if (ft({ FT(IQ3_XXS) })) {
+            new_type = GGML_TYPE_IQ2_S;
+        }
+    } else if (role == ROLE_FFN_DOWN) {
+        const int  n_layer = qs.n_ffn_down;
+        const int  i_layer = layer_of(qs.i_ffn_down++, n_layer);
+        const bool first8  = i_layer < n_layer/8;
+        const bool first16 = i_layer < n_layer/16;
+        const bool more    = more_bits(i_layer, n_layer);
 
-        ++qs.i_ffn_down;
-    } else if (category == TENSOR_CATEGORY_ATTENTION_OUTPUT) {
-        if (arch != LLM_ARCH_FALCON) {
-            if (qs.model.hparams.n_expert == 8) {
-                if (ftype == LLAMA_FTYPE_MOSTLY_Q2_K   || ftype == LLAMA_FTYPE_MOSTLY_IQ3_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS ||
-                    ftype == LLAMA_FTYPE_MOSTLY_Q3_K_S || ftype == LLAMA_FTYPE_MOSTLY_Q3_K_M  || ftype == LLAMA_FTYPE_MOSTLY_IQ4_NL  ||
-                    ftype == LLAMA_FTYPE_MOSTLY_Q4_K_S || ftype == LLAMA_FTYPE_MOSTLY_Q4_K_M  || ftype == LLAMA_FTYPE_MOSTLY_IQ3_S  ||
-                    ftype == LLAMA_FTYPE_MOSTLY_IQ3_M  || ftype == LLAMA_FTYPE_MOSTLY_IQ4_XS) { new_type = GGML_TYPE_Q5_K; }
-            } else {
-                if      (ftype == LLAMA_FTYPE_MOSTLY_Q2_K   ) { new_type = GGML_TYPE_Q3_K; }
-                else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS) { new_type = GGML_TYPE_IQ3_S; }
-                else if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_M ) { new_type = GGML_TYPE_Q4_K; }
-                else if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_L ) { new_type = GGML_TYPE_Q5_K; }
-                else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_M  ) { new_type = GGML_TYPE_Q4_K; }
+        if (ft({ FT(Q2_K) })) {
+            new_type = GGML_TYPE_Q3_K;
+        } else if (ft({ FT(Q2_K_S) })) {
+            if (first8) {
+                new_type = GGML_TYPE_Q4_K;
             }
-        } else if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_L) { new_type = GGML_TYPE_Q4_K; }
+        } else if (ft({ FT(IQ3_XXS) }) && !qs.has_imatrix) {
+            new_type = first8 ? GGML_TYPE_Q4_K : GGML_TYPE_Q3_K;
+        } else if (ft({ FT(Q3_K_M) })) {
+            new_type = first16 ? GGML_TYPE_Q5_K : !falcon || more ? GGML_TYPE_Q4_K : GGML_TYPE_Q3_K;
+        } else if (ft({ FT(IQ3_M) }) && (first8 || (expert8 && more))) {
+            new_type = GGML_TYPE_Q4_K;
+        } else if (ft({ FT(Q3_K_L) })) {
+            new_type = falcon ? GGML_TYPE_Q4_K : GGML_TYPE_Q5_K;
+        } else if (ft({ FT(Q4_K_M) })) {
+            if (!falcon) {
+                if (more) {
+                    new_type = GGML_TYPE_Q6_K;
+                }
+            } else {
+                new_type = first16 ? GGML_TYPE_Q6_K : more ? GGML_TYPE_Q5_K : GGML_TYPE_Q4_K;
+            }
+        } else if (first8 && ft({ FT(IQ4_NL), FT(IQ4_XS) }) && !qs.has_imatrix) {
+            new_type = GGML_TYPE_Q5_K;
+        } else if (ft({ FT(Q5_K_M) }) && more) {
+            new_type = GGML_TYPE_Q6_K;
+        } else if (ft({ FT(Q4_K_S) }) && !falcon && first8) {
+            new_type = GGML_TYPE_Q5_K;
+        } else if (ft({ FT(Q4_0), FT(Q5_0) }) && qs.has_imatrix && first8) {
+            // the first ffn_down layers are unstable in Q4_0 and Q5_0 even with an imatrix; without one the files
+            // keep their old types, as Q4_1 and Q5_1 are unstable there
+            new_type = ft({ FT(Q4_0) }) ? GGML_TYPE_Q4_1 : GGML_TYPE_Q5_1;
+        }
+    } else if (role == ROLE_ATTN_OUTPUT) {
+        if (falcon) {
+            if (ft({ FT(Q3_K_L) })) {
+                new_type = GGML_TYPE_Q4_K;
+            }
+        } else if (expert8) {
+            if (ft({ FT(Q2_K), FT(IQ3_XS), FT(IQ3_XXS), FT(Q3_K_S), FT(Q3_K_M), FT(IQ4_NL), FT(Q4_K_S), FT(Q4_K_M),
+                     FT(IQ3_S), FT(IQ3_M), FT(IQ4_XS) })) {
+                new_type = GGML_TYPE_Q5_K;
+            }
+        } else if (ft({ FT(Q2_K) })) {
+            new_type = GGML_TYPE_Q3_K;
+        } else if (ft({ FT(IQ3_XXS) })) {
+            new_type = GGML_TYPE_IQ3_S;
+        } else if (ft({ FT(Q3_K_M), FT(IQ3_M) })) {
+            new_type = GGML_TYPE_Q4_K;
+        } else if (ft({ FT(Q3_K_L) })) {
+            new_type = GGML_TYPE_Q5_K;
+        }
+    } else if (role == ROLE_FFN_GATE || role == ROLE_FFN_UP) {
+        const bool gate    = role == ROLE_FFN_GATE;
+        const int  n_layer = gate ? qs.n_ffn_gate : qs.n_ffn_up;
+        const int  i_layer = layer_of((gate ? qs.i_ffn_gate : qs.i_ffn_up)++, n_layer);
+        if (iq3_mid && i_layer >= n_layer/8 && i_layer < 7*n_layer/8) {
+            new_type = GGML_TYPE_IQ3_XXS;
+        }
     }
-    else if (category == TENSOR_CATEGORY_ATTENTION_QKV) {
-        if (ftype == LLAMA_FTYPE_MOSTLY_Q3_K_M || ftype == LLAMA_FTYPE_MOSTLY_Q3_K_L || ftype == LLAMA_FTYPE_MOSTLY_IQ3_M) { new_type = GGML_TYPE_Q4_K; }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_Q4_K_M) { new_type = GGML_TYPE_Q5_K; }
-        else if (ftype == LLAMA_FTYPE_MOSTLY_Q5_K_M) { new_type = GGML_TYPE_Q6_K; }
-    }
-    else if (category == TENSOR_CATEGORY_FFN_GATE) {
-        auto info = layer_info(qs.i_ffn_gate, qs.n_ffn_gate, name.c_str());
-        int i_layer = info.first, n_layer = info.second;
-        if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_XS && i_layer >= n_layer / 8 && i_layer < 7 * n_layer / 8) { new_type = GGML_TYPE_IQ3_XXS; }
 
-        ++qs.i_ffn_gate;
-    }
-    else if (category == TENSOR_CATEGORY_FFN_UP) {
-        auto info = layer_info(qs.i_ffn_up, qs.n_ffn_up, name.c_str());
-        int i_layer = info.first, n_layer = info.second;
-        if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_XS && i_layer >= n_layer / 8 && i_layer < 7 * n_layer / 8) { new_type = GGML_TYPE_IQ3_XXS; }
-
-        ++qs.i_ffn_up;
-    }
-
-    // raon1_mini: the dense attention projections and the shared expert carry most of the low-bit loss, attn_output and attn_gate most of all
-    // only raise to a floor, after the counters above are updated, so the rest of the mixture does not change
+    // raon1_mini: the dense attention projections and the shared expert lose most at low bits, so they get a floor;
+    // it comes after the counters above so that the rest of the mixture stays as it is
     if (arch == LLM_ARCH_RAON1_MINI && ggml_is_quantized(new_type)) {
-        const bool k_4_5 = ftype == LLAMA_FTYPE_MOSTLY_Q4_K_S || ftype == LLAMA_FTYPE_MOSTLY_Q4_K_M ||
-                           ftype == LLAMA_FTYPE_MOSTLY_Q5_K_S || ftype == LLAMA_FTYPE_MOSTLY_Q5_K_M;
-        // IQ4_XS/NL and the 1-3 bit K and IQ mixtures (not Q2_0, TQ1_0, TQ2_0 or Q1_0)
-        const bool low   = ftype == LLAMA_FTYPE_MOSTLY_IQ4_XS  || ftype == LLAMA_FTYPE_MOSTLY_IQ4_NL ||
-                           ftype == LLAMA_FTYPE_MOSTLY_Q3_K_S  || ftype == LLAMA_FTYPE_MOSTLY_Q3_K_M || ftype == LLAMA_FTYPE_MOSTLY_Q3_K_L ||
-                           ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ3_S  ||
-                           ftype == LLAMA_FTYPE_MOSTLY_IQ3_M   || ftype == LLAMA_FTYPE_MOSTLY_Q2_K   || ftype == LLAMA_FTYPE_MOSTLY_Q2_K_S ||
-                           ftype == LLAMA_FTYPE_MOSTLY_IQ2_XXS || ftype == LLAMA_FTYPE_MOSTLY_IQ2_XS || ftype == LLAMA_FTYPE_MOSTLY_IQ2_S  ||
-                           ftype == LLAMA_FTYPE_MOSTLY_IQ2_M   || ftype == LLAMA_FTYPE_MOSTLY_IQ1_S  || ftype == LLAMA_FTYPE_MOSTLY_IQ1_M;
+        const bool k_4_5 = ft({ FT(Q4_K_S), FT(Q4_K_M), FT(Q5_K_S), FT(Q5_K_M) });
+        const bool low   = ft({ FT(IQ4_XS), FT(IQ4_NL), FT(Q3_K_S), FT(Q3_K_M), FT(Q3_K_L), FT(IQ3_XXS), FT(IQ3_XS), FT(IQ3_S), FT(IQ3_M),
+                                FT(Q2_K), FT(Q2_K_S), FT(IQ2_XXS), FT(IQ2_XS), FT(IQ2_S), FT(IQ2_M), FT(IQ1_S), FT(IQ1_M) });
+
         ggml_type floor_type = GGML_TYPE_COUNT;
-        if (category == TENSOR_CATEGORY_ATTENTION_OUTPUT || category == TENSOR_CATEGORY_ATTENTION_GATE) {
+        if (role == ROLE_ATTN_OUTPUT || role == ROLE_ATTN_GATE) {
             floor_type = k_4_5 ? GGML_TYPE_Q8_0 : low ? GGML_TYPE_Q6_K : GGML_TYPE_COUNT;
-        } else if (name.find("attn_q_a.weight") != std::string::npos || name.find("attn_q_b.weight")      != std::string::npos ||
-                   name.find("attn_k_b.weight") != std::string::npos || name.find("attn_kv_a_mqa.weight") != std::string::npos ||
-                   name.find("attn_v_b.weight") != std::string::npos || name.find("_shexp.weight")        != std::string::npos) {
+        } else if (has_any(name, { "attn_q_a.weight", "attn_q_b.weight", "attn_k_b.weight", "attn_kv_a_mqa.weight", "attn_v_b.weight", "_shexp.weight" })) {
             floor_type = k_4_5 || low ? GGML_TYPE_Q6_K : GGML_TYPE_COUNT;
-        } else if (category == TENSOR_CATEGORY_ATTENTION_Q || category == TENSOR_CATEGORY_ATTENTION_K ||
-                   category == TENSOR_CATEGORY_ATTENTION_V || name.find("ssm_g.weight") != std::string::npos) {
+        } else if (is_in(role, { ROLE_ATTN_Q, ROLE_ATTN_K, ROLE_ATTN_V }) || has_any(name, { "ssm_g.weight" })) {
             floor_type = k_4_5 ? GGML_TYPE_Q6_K : GGML_TYPE_COUNT;
         }
         if (floor_type != GGML_TYPE_COUNT && bits_per_weight(new_type) < bits_per_weight(floor_type)) {
@@ -776,2839 +608,2297 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
     return new_type;
 }
 
-// determine the ggml_type that this tensor should be quantized to
-static ggml_type llama_tensor_get_type(quantize_state_impl & qs,
-    const llama_model_quantize_params * params,
-    const ggml_tensor * tensor,
-    const ggml_type default_type,
-    const tensor_metadata & tm
-) {
-    if (params->target_bpw != -1.0f || params->target_size != -1) { return tensor->type; }
-    if (!tensor_allows_quantization(params, qs.model.arch, tensor)) { return tensor->type; }
-    if (params->token_embedding_type < GGML_TYPE_COUNT && tm.category == TENSOR_CATEGORY_TOKEN_EMBD) {
-        // per_layer_token_embd follows --token-embedding-type by default, but it is a large
-        // separate table, so let an explicit --tensor-type name it
-        const bool named = std::strcmp(tensor->name, "per_layer_token_embd.weight") == 0 && tensor_type_override_for(qs, tensor->name) != GGML_TYPE_COUNT;
-        if (!named) { return params->token_embedding_type; }
+static ggml_type llama_tensor_get_type(quantize_state_impl & qs, llama_ftype ftype, const ggml_tensor * tensor, ggml_type default_type, const tensor_metadata & tm) {
+    const auto * params = qs.params;
+
+    // with a size target the types are chosen later, by target_bpw_type()
+    if (params->target_bpw != -1.0f || params->target_size != -1 || !tensor_allows_quantization(params, qs.model.arch, tensor)) {
+        return tensor->type;
     }
-    if (params->output_tensor_type < GGML_TYPE_COUNT && tm.category == TENSOR_CATEGORY_OUTPUT) { return params->output_tensor_type; }
+
+    const ggml_type manual_type = qs.type_override(tensor->name);
+
+    if (params->token_embedding_type < GGML_TYPE_COUNT && tm.role == ROLE_TOKEN_EMBD) {
+        // per_layer_token_embd is a large table of its own: a tt_overrides pattern that names it wins
+        if (manual_type == GGML_TYPE_COUNT || std::strcmp(tensor->name, "per_layer_token_embd.weight") != 0) {
+            return params->token_embedding_type;
+        }
+    }
+    if (params->output_tensor_type < GGML_TYPE_COUNT && tm.role == ROLE_OUTPUT) {
+        return params->output_tensor_type;
+    }
+    if (!ggml_is_quantized(default_type)) {
+        return default_type;
+    }
 
     ggml_type new_type = default_type;
-
-    // get more optimal quantization type based on the tensor shape, layer, etc.
-    if (ggml_is_quantized(default_type)) {
-        // if the user provided tensor types, use those
-        const ggml_type manual_type = tensor_type_override_for(qs, tensor->name);
-        const bool manual = manual_type != GGML_TYPE_COUNT;
-        if (manual && manual_type != new_type) {
+    if (manual_type != GGML_TYPE_COUNT) {
+        if (manual_type != new_type) {
             LLAMA_LOG_WARN("%s: %-36s - applying manual override: %s -> %s\n",
                 __func__, tensor->name, ggml_type_name(new_type), ggml_type_name(manual_type));
             new_type = manual_type;
         }
-
-        // otherwise, use the standard logic
-        if (!manual && !params->pure) { new_type = llama_tensor_get_type_impl(qs, new_type, tensor, params->ftype, tm.category); }
-
-        // if incompatible tensor shape, fallback to a compatible type
-        new_type = tensor_type_fallback(qs, tensor, new_type);
+    } else if (!params->pure) {
+        new_type = llama_tensor_get_type_impl(qs, new_type, tensor, ftype, tm.role);
     }
 
-    return new_type;
+    return tensor_type_fallback(qs, tensor, new_type);
 }
 
-// quantize rows [first_row, first_row + nrows), indexed globally across all expert matrices
-// note: chunks never cross an expert boundary since each expert has its own imatrix slice
-static size_t llama_tensor_quantize_impl(ggml_type new_type,
-    const float * f32_data,
-    void * new_data,
-    const int64_t chunk_size,
-    int64_t first_row,
-    int64_t nrows,
-    int64_t nrows_per_expert,
-    int64_t n_per_row,
-    const float * imatrix,
-    std::vector<std::thread> & workers,
-    const int nthread
-) {
-    const size_t row_size = ggml_row_size(new_type, n_per_row);
-
-    auto imatrix_for_row = [=](int64_t row_global) {
-        return imatrix ? imatrix + (row_global / nrows_per_expert) * n_per_row : nullptr;
-    };
-
-    if (nthread < 2) {
-        // single-thread
-        size_t new_size = 0;
-        for (int64_t row = 0; row < nrows;) {
-            const int64_t row_global = first_row + row;
-            const int64_t this_nrow  = std::min(nrows - row, nrows_per_expert - row_global % nrows_per_expert);
-            void * this_data = (char *) new_data + row * row_size;
-            size_t this_size = ggml_quantize_chunk(new_type, f32_data + row * n_per_row, this_data, 0, this_nrow, n_per_row, imatrix_for_row(row_global));
-            if (!ggml_validate_row_data(new_type, this_data, this_size)) { throw std::runtime_error("quantized data validation failed"); }
-
-            new_size += this_size;
-            row += this_nrow;
-        }
-
-        return new_size;
-    }
+// Quantizes nrows rows of n_per_row values, which start at row first_row of the tensor, and returns the bytes written.
+// A call of ggml_quantize_chunk() stays inside one expert (nrows_per_expert rows), as each expert has its own slice of
+// the imatrix; with several threads it takes at most chunk_size values.
+static size_t llama_tensor_quantize_impl(ggml_type new_type, const float * f32_data, void * new_data, int64_t chunk_size,
+        int64_t first_row, int64_t nrows, int64_t nrows_per_expert, int64_t n_per_row, const float * imatrix, int nthread) {
+    const size_t  row_size        = ggml_row_size(new_type, n_per_row);
+    const int64_t nrows_per_chunk = nthread < 2 ? nrows : chunk_size / n_per_row;
 
     std::mutex mutex;
-    int64_t counter = 0;
-    size_t new_size = 0;
-    bool valid = true;
-    auto compute = [&mutex, &counter, &new_size, &valid, new_type, f32_data, new_data, chunk_size,
-            first_row, nrows, nrows_per_expert, n_per_row, row_size, imatrix_for_row] {
-        const int64_t nrows_per_chunk = chunk_size / n_per_row;
+    int64_t next_row = 0;
+    size_t  new_size = 0;
+    bool    valid    = true;
+
+    const auto compute = [&] {
         size_t local_size = 0;
         while (true) {
-            std::unique_lock<std::mutex> lock(mutex);
-            if (counter >= nrows) {
-                if (local_size > 0) { new_size += local_size; }
-                break;
+            int64_t row, count;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                row = next_row;
+                if (row >= nrows) {
+                    new_size += local_size;
+                    return;
+                }
+                const int64_t in_expert = (first_row + row) % nrows_per_expert;
+                count = std::min({ nrows - row, nrows_per_chunk, nrows_per_expert - in_expert });
+                next_row += count;
             }
-            const int64_t row        = counter;
-            const int64_t row_global = first_row + row;
-            // stop at the expert boundary
-            const int64_t this_nrow  = std::min(std::min(nrows - row, nrows_per_chunk), nrows_per_expert - row_global % nrows_per_expert);
-            counter += this_nrow;
-            lock.unlock();
 
-            void * this_data = (char *) new_data + row * row_size;
-            size_t this_size = ggml_quantize_chunk(new_type, f32_data + row * n_per_row, this_data, 0, this_nrow, n_per_row, imatrix_for_row(row_global));
-            local_size += this_size;
+            const float * weights = imatrix ? imatrix + (first_row + row) / nrows_per_expert * n_per_row : nullptr;
+            void * dst = (char *) new_data + row * row_size;
+            const size_t size = ggml_quantize_chunk(new_type, f32_data + row * n_per_row, dst, 0, count, n_per_row, weights);
+            local_size += size;
 
-            // validate the quantized data
-            if (!ggml_validate_row_data(new_type, this_data, this_size)) {
-                std::unique_lock<std::mutex> lock(mutex);
+            if (!ggml_validate_row_data(new_type, dst, size)) {
+                std::lock_guard<std::mutex> lock(mutex);
                 valid = false;
-                break;
+                return;
             }
         }
     };
 
-    for (int it = 0; it < nthread - 1; ++it) { workers.emplace_back(compute); }
+    std::vector<std::thread> workers;
+    for (int i = 1; i < nthread; i++) {
+        workers.emplace_back(compute);
+    }
     compute();
-    for (auto & w : workers) { w.join(); }
-    workers.clear();
-    if (!valid) { throw std::runtime_error("quantized data validation failed"); }
+    for (auto & w : workers) {
+        w.join();
+    }
+    if (!valid) {
+        throw std::runtime_error("quantized data validation failed");
+    }
 
     return new_size;
 }
 
-// Returns tensor type overrides that meet a global file size or bpw target
-static std::unordered_map<std::string, ggml_type> target_bpw_type(
-    llama_model_loader & ml,
-    quantize_state_impl & qs,
-    const std::vector<const llama_model_loader::llama_tensor_weight *> & tensors,
-    const std::map<int, std::string> & mapped,
-    const std::unordered_map<std::string, std::vector<float>> * values_data,
-    const std::unordered_map<std::string, std::vector<float>> * activations_data,
-    const std::unordered_map<std::string, std::vector<float>> * statistics_data,
-    const std::vector<std::string> * stats_schema,
-    const std::unordered_map<std::string, ggml_type> * locked_tensors,
-    int nthread
-) {
-    bool interrupted = false;
-    std::mutex interrupt_mutex;
-    auto poll_interrupt = [&]() {
-        if (!qs.params->abort_callback) { return false; }
-        std::lock_guard<std::mutex> lock(interrupt_mutex);
-        if (!interrupted) { interrupted = qs.params->abort_callback(qs.params->abort_callback_data); }
-        return interrupted;
-    };
+//
+// Types for a target size: target_bpw_type() measures on a sample of rows what every candidate type costs each tensor
+// in error, and then spends a byte budget where it removes the most error.
+//
 
-    // GGML_TYPE scores
-    struct type_scores {
-        ggml_type type = GGML_TYPE_COUNT;
-        float bpw = 0.0f;
-        size_t bytes = 0;
-        double error = 0.0;
-        double mse = 0.0;
-        double wce = 0.0;
-    };
+static const char * const BPW_FUNC = "target_bpw_type"; // prefix of the log lines and of the errors
 
-    // Tensor quantization type choice
-    struct type_choice {
-        const llama_model_loader::llama_tensor_weight * w = nullptr;
-        std::vector<type_scores> candidates;
-        int choice = -1;
-        float min_bpw = 0.0;
-        float max_bpw = 0.0;
-        size_t n_elements = 0;
-        float boost = 1.0f;
-    };
+static constexpr ggml_type bpw_types[] = {
+    GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,
+    GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_K,
+    GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_F16, GGML_TYPE_BF16,
+};
 
-    // Quantization types
-    static constexpr ggml_type quant_types[] = {
-        GGML_TYPE_IQ1_S,
-        GGML_TYPE_IQ1_M,
-        GGML_TYPE_IQ2_XXS,
-        GGML_TYPE_IQ2_XS,
-        GGML_TYPE_IQ2_S,
-        GGML_TYPE_IQ3_XXS,
-        GGML_TYPE_IQ3_S,
-        GGML_TYPE_IQ4_XS,
-        GGML_TYPE_IQ4_NL,
-        GGML_TYPE_Q2_K,
-        GGML_TYPE_Q3_K,
-        GGML_TYPE_Q4_0,
-        GGML_TYPE_Q4_1,
-        GGML_TYPE_Q4_K,
-        GGML_TYPE_Q5_0,
-        GGML_TYPE_Q5_1,
-        GGML_TYPE_Q5_K,
-        GGML_TYPE_Q6_K,
-        GGML_TYPE_Q8_0,
-        GGML_TYPE_F16,
-        GGML_TYPE_BF16,
-    };
+static constexpr double   BPW_EPS         = 1e-12;
+static constexpr double   BPW_INF         = std::numeric_limits<double>::infinity();
+static constexpr uint64_t BPW_STATE_MAGIC = 0x4250572d5632; // "BPW-V2"
+static constexpr uint64_t BPW_HASH_MAGIC  = 0xeabada55cafed00d;
+static constexpr float    BPW_BOOST_TAPER = 2.2f; // below this bpw a boost starves the other tensors
 
-    static constexpr double EPSILON = 1e-12;
-    static constexpr double LQ_INFINITE = std::numeric_limits<double>::infinity();
-    static constexpr uint64_t STATE_MAGIC = 0x4250572d5632; // "BPW-V2"
-    static constexpr uint64_t HASH_MAGIC = 0xeabada55cafed00d;
-    static constexpr float ffn_down_boost = 6.0f;
-    static constexpr float output_boost = 3.0f;
-    static constexpr float tied_embd_boost = 2.5f;
-    static constexpr float attn_v_boost = 1.25f;
-    static constexpr float boost_taper = 2.2f; // boost starves other tensors below 2.2 bpw
-    static constexpr double downward_threshold = 0.08; // potential gains smaller than 8% are not trusted
-    const char * func = __func__;
+struct bpw_candidate {
+    ggml_type type  = GGML_TYPE_COUNT;
+    float     bpw   = 0.0f;
+    size_t    bytes = 0;
+    double    error = 0.0;
+};
 
-    // --target-exclude must leave at least one quant type in the pool
-    if (qs.has_ignored_types) {
-        bool all_ignored = true;
-        for (const ggml_type t : quant_types) {
-            if (!qs.ignored_types[t]) { all_ignored = false; break; }
+struct bpw_tensor {
+    weight_ptr w = nullptr;
+    std::vector<bpw_candidate> candidates; // by size, each one with less error than the one before
+    int    choice     = -1;
+    float  min_bpw    = 0.0f;
+    float  max_bpw    = 0.0f;
+    size_t n_elements = 0;
+    float  boost      = 1.0f; // > 1: the tensor is preferred when the budget is spent
+
+    const char * name() const { return ggml_get_name(w->tensor); }
+
+    const bpw_candidate & chosen() const { return candidates[choice]; }
+
+    // the index of the candidate of this type, which is added with an unknown error if there is none
+    int candidate_of(ggml_type type);
+};
+
+static size_t tensor_bytes_as(const ggml_tensor * t, ggml_type type) {
+    return (size_t) ggml_nrows(t) * ggml_row_size(type, t->ne[0]);
+}
+
+static double tensor_bpw_as(const ggml_tensor * t, ggml_type type) {
+    return (double) tensor_bytes_as(t, type) * 8.0 / (double) ggml_nelements(t);
+}
+
+static bool type_fits(const ggml_tensor * t, ggml_type type) {
+    const int64_t block_size = ggml_blck_size(type);
+    return block_size <= 1 || t->ne[0] % block_size == 0;
+}
+
+static ggml_type fitting_type(const ggml_tensor * t, ggml_type type) {
+    if (type_fits(t, type)) {
+        return type;
+    }
+    const ggml_type fallback = fallback_type_for(type);
+    return fallback != GGML_TYPE_COUNT && type_fits(t, fallback) ? fallback : GGML_TYPE_F16;
+}
+
+int bpw_tensor::candidate_of(ggml_type type) {
+    for (size_t j = 0; j < candidates.size(); ++j) {
+        if (candidates[j].type == type) {
+            return (int) j;
         }
+    }
+    bpw_candidate c;
+    c.type  = type;
+    c.bpw   = (float) tensor_bpw_as(w->tensor, type);
+    c.bytes = tensor_bytes_as(w->tensor, type);
+    c.error = std::numeric_limits<float>::quiet_NaN();
+    candidates.push_back(c);
+    return (int) candidates.size() - 1;
+}
 
-        if (all_ignored) { throw std::runtime_error(format("%s: --target-exclude bars every quant type in the selection pool\n", func)); }
+// djb2, chained through h; never returns 0
+static uint64_t djb2_hash(const void * data, size_t n, uint64_t h = 5381) {
+    for (size_t i = 0; i < n; ++i) {
+        h = h * 33 + ((const uint8_t *) data)[i];
+    }
+    return h ? h : BPW_HASH_MAGIC;
+}
+
+static bool is_angle_sensitive(const std::string & name) {
+    return has_any(name, { "attn_q.weight", "attn_k.weight", "attn_qkv.weight", "attn_q_a.weight", "attn_q_b.weight" });
+}
+
+template <typename T>
+static void write_pod(std::ostream & out, const T & value) {
+    out.write((const char *) &value, sizeof(value));
+}
+
+template <typename T>
+static void read_pod(std::istream & in, T & value) {
+    in.read((char *) &value, sizeof(value));
+}
+
+// mean without the lowest and the highest 1% of the values; reorders v
+static double trimmed_mean(std::vector<double> & v) {
+    const size_t n = v.size();
+    if (n == 0) {
+        return 0.0;
+    }
+    if (n < 100) {
+        return std::accumulate(v.begin(), v.end(), 0.0) / (double) n;
+    }
+    const size_t k = (size_t) ((double) n * 0.01);
+    std::nth_element(v.begin(), v.begin() + k, v.end());
+    std::nth_element(v.begin() + k, v.end() - k, v.end());
+    return std::accumulate(v.begin() + k, v.end() - k, 0.0) / std::max(1.0, (double) (n - 2*k));
+}
+
+static const std::vector<float> * find_side_data(const side_data * data, const std::string & name) {
+    if (!data) {
+        return nullptr;
+    }
+    const auto it = data->find(name);
+    return it == data->end() ? nullptr : &it->second;
+}
+
+// What the side data (values, activations) of a tensor has to be: one slice of n_per_row values for each of its
+// ne2 matrices. A single slice is repeated in storage; another size is no side data.
+static const float * broadcast_side_data(const side_data * data, const std::string & name, int64_t ne2, int64_t n_per_row,
+        std::vector<float> & storage, bool & mismatch) {
+    const std::vector<float> * found = find_side_data(data, name);
+    if (!found) {
+        return nullptr;
+    }
+    const std::vector<float> & v = *found;
+    if (v.size() == (size_t) ne2 * n_per_row) {
+        return v.data();
+    }
+    if (v.size() != (size_t) n_per_row) {
+        mismatch = true;
+        return nullptr;
+    }
+    storage.clear();
+    for (int64_t s = 0; s < ne2; ++s) {
+        storage.insert(storage.end(), v.begin(), v.end());
+    }
+    return storage.data();
+}
+
+// sigma_1 / sigma_20 of the rows of a sample (m rows of n values), each scaled to unit length, estimated with a
+// randomized SVD (Halko, Martinsson, Tropp: https://arxiv.org/abs/0909.4061); infinite when it cannot be told
+static float sample_condition_number(const std::vector<float> & sample, const int64_t n, const int64_t m) {
+    constexpr int64_t rank     = 25;
+    constexpr int64_t k        = 20;
+    constexpr float   eps_norm = 1e-8f;
+    constexpr float   eps_eig  = BPW_EPS;
+    constexpr float   unknown  = std::numeric_limits<float>::infinity();
+
+    if (m < 1 || n < 1) {
+        return unknown;
     }
 
-    // Tensor size in bytes for a given type
-    auto tensor_bytes = [](const ggml_tensor * gt, const ggml_type gq) -> size_t {
-        return (size_t)ggml_nrows(gt) * ggml_row_size(gq, gt->ne[0]);
-    };
-
-    // Tensor bpw for a given type
-    auto tensor_bpw = [&](const ggml_tensor * gt, const ggml_type gq) -> double {
-        return (double)tensor_bytes(gt, gq) * 8.0 / (double)ggml_nelements(gt);
-    };
-
-    // Check if tensor is compatible with quantization type
-    auto is_compatible = [](const ggml_tensor * gt, const ggml_type gq) -> bool {
-        const int64_t blck = ggml_blck_size(gq);
-        return blck <= 1 || gt->ne[0] % blck == 0;
-    };
-
-    // Get suitable fallback for type
-    auto make_compatible = [&](const ggml_tensor * gt, const ggml_type gq) -> ggml_type {
-        if (is_compatible(gt, gq)) { return gq; }
-        const ggml_type fb = fallback_type_for(gq);
-        return fb != GGML_TYPE_COUNT && is_compatible(gt, fb) ? fb : GGML_TYPE_F16;
-    };
-
-    // Check if tensor is an IQ type
-    auto is_iq = [](const enum ggml_type gt) {
-        switch (gt) {
-            case GGML_TYPE_IQ1_S:
-            case GGML_TYPE_IQ1_M:
-            case GGML_TYPE_IQ2_XXS:
-            case GGML_TYPE_IQ2_XS:
-            case GGML_TYPE_IQ2_S:
-            case GGML_TYPE_IQ3_XXS:
-            case GGML_TYPE_IQ3_S:
-            case GGML_TYPE_IQ4_NL:
-            case GGML_TYPE_IQ4_XS:
-                return true;
-            default:
-                return false;
+    std::vector<float> a;
+    a.reserve((size_t) m * n);
+    for (int64_t r = 0; r < m; ++r) {
+        const float * row = sample.data() + r * n;
+        double sq = 0.0;
+        int64_t j = 0;
+        for (; j < n && std::isfinite(row[j]); ++j) {
+            sq += (double) row[j] * (double) row[j];
         }
-    };
-
-    // Check if tensor can be quantized
-    auto can_quantize = [&](const ggml_tensor * gt) -> bool {
-        if (ggml_n_dims(gt) < 2 || ggml_n_dims(gt) > 3) { return false; } // skip 1D & 4D+ tensors
-        return tensor_allows_quantization(qs.params, qs.model.arch, gt);
-    };
-
-    // DJB2 hashing algorithm
-    auto djb2_hash = [&](const uint8_t * data, const size_t n, uint64_t h = 5381) -> uint64_t {
-        for (size_t i = 0; i < n; ++i) { h = (h << 5) + h + data[i]; }
-        return h ? h : HASH_MAGIC;
-    };
-
-    // Model ID from the metadata, the imatrix data and the pruned layers
-    const uint64_t model_id = [&] {
-        const size_t sz = gguf_get_meta_size(ml.metadata);
-        std::vector<uint8_t> buf(sz);
-        gguf_get_meta_data(ml.metadata, buf.data());
-        uint64_t h = djb2_hash(buf.data(), buf.size());
-        auto hash_bytes = [&](const void * data, const size_t n) { h = djb2_hash((const uint8_t *)data, n, h); };
-        auto hash_size = [&](const uint64_t n) { hash_bytes(& n, sizeof(n)); };
-
-        for (const auto * m : { values_data, activations_data, statistics_data }) {
-            const uint8_t present = m != nullptr;
-            hash_bytes(& present, sizeof(present));
-            if (!m) { continue; }
-
-            // the maps have no fixed order
-            std::vector<std::string> names;
-            names.reserve(m->size());
-            for (const auto & e : * m) { names.push_back(e.first); }
-            std::sort(names.begin(), names.end());
-
-            hash_size(names.size());
-            for (const auto & name : names) {
-                const std::vector<float> & v = m->at(name);
-                hash_size(name.size());
-                hash_bytes(name.data(), name.size());
-                hash_size(v.size());
-                hash_bytes(v.data(), v.size() * sizeof(float));
-            }
+        const float length = std::sqrt((float) sq);
+        if (j < n || length <= eps_norm) {
+            continue;
         }
-
-        const uint8_t has_schema = stats_schema != nullptr;
-        hash_bytes(& has_schema, sizeof(has_schema));
-        if (stats_schema) {
-            hash_size(stats_schema->size());
-            for (const auto & name : * stats_schema) {
-                hash_size(name.size());
-                hash_bytes(name.data(), name.size());
-            }
-        }
-
-        for (const auto & [blk, num] : mapped) {
-            const int32_t b = blk;
-            hash_bytes(& b, sizeof(b));
-            hash_size(num.size());
-            hash_bytes(num.data(), num.size());
-        }
-
-        return h;
-    }();
-
-    std::string checkpoint_file;
-
-    {
-        char hex[17];
-        std::string name;
-        std::snprintf(hex, sizeof(hex), "%016" PRIx64, (uint64_t)model_id);
-        ml.get_key(LLM_KV_GENERAL_NAME, name, false);
-        name.erase(0, name.find_last_of('/') + 1);
-        std::replace(name.begin(), name.end(), ' ', '_');
-        name.empty() ? checkpoint_file = ml.arch_name : checkpoint_file = name;
-        checkpoint_file += "-" + std::string(hex) + ".bpw_state";
-
-        if (qs.params->state_file) {
-            if (qs.params->state_file[0] != '\0') { checkpoint_file = qs.params->state_file; }
-            const char * fname = checkpoint_file.c_str();
-            FILE * f = std::fopen(fname, "rb");
-            if (!f && errno == ENOENT) {
-                f = std::fopen(fname, "wbx");
-                if (!f) { throw std::runtime_error(format("%s: failed to open %s: %s\n", func, fname, std::strerror(errno))); }
-                std::fclose(f);
-                if (std::remove(fname) != 0) { LLAMA_LOG_WARN("%s: failed to remove %s: %s\n", func, fname, std::strerror(errno)); }
-            } else {
-                const bool readable = f && (std::fgetc(f) != EOF || !std::ferror(f));
-                const int err = errno;
-                if (f) { std::fclose(f); }
-                if (!readable) { throw std::runtime_error(format("%s: failed to open %s: %s\n", func, fname, std::strerror(err))); }
-            }
+        const float scale = 1.0f / length;
+        for (j = 0; j < n; ++j) {
+            a.push_back(row[j] * scale);
         }
     }
 
-    // Save vector<type_choice> state to disk
-    auto save_state = [&](const std::vector<type_choice> & all_tensors) {
-        const std::string tmp = checkpoint_file + ".tmp";
-        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-        if (!ofs) {
-            LLAMA_LOG_WARN("\n\t%s: failed to save progress to %s (open error)\n", func, tmp.c_str());
-            return;
-        }
-        ofs.write((const char *)& STATE_MAGIC, sizeof(STATE_MAGIC));
-        ofs.write((const char *)& model_id, sizeof(model_id));
-        const uint64_t n = all_tensors.size();
-        ofs.write((const char *)& n, sizeof(n));
-        for (const auto & tn : all_tensors) {
-            const std::string name = ggml_get_name(tn.w->tensor);
-            const auto len = (uint32_t)name.size();
-            ofs.write((const char *)& len, sizeof(len));
-            ofs.write(name.data(), len);
-
-            const uint64_t sz = tn.candidates.size();
-            ofs.write((const char *)& sz, sizeof(sz));
-            ofs.write((const char *)& tn.choice, sizeof(tn.choice));
-            ofs.write((const char *)& tn.min_bpw, sizeof(tn.min_bpw));
-            ofs.write((const char *)& tn.max_bpw, sizeof(tn.max_bpw));
-            const uint64_t ne = tn.n_elements;
-            ofs.write((const char *)& ne, sizeof(ne));
-
-            for (const auto & c : tn.candidates) {
-                const int32_t tp = c.type;
-                const uint64_t bt = c.bytes;
-                ofs.write((const char *)& tp, sizeof(tp));
-                ofs.write((const char *)& c.bpw, sizeof(c.bpw));
-                ofs.write((const char *)& bt, sizeof(bt));
-                ofs.write((const char *)& c.error, sizeof(c.error));
-            }
-        }
-
-        const bool werr = ofs.fail() || ofs.bad();
-        ofs.close();
-        if (werr || ofs.fail() || ofs.bad()) {
-            std::remove(tmp.c_str());
-            LLAMA_LOG_WARN("\n\t%s: failed to save progress to %s (write error)\n", func, tmp.c_str());
-            return;
-        }
-
-        std::remove(checkpoint_file.c_str());
-        if (std::rename(tmp.c_str(), checkpoint_file.c_str()) != 0) {
-            LLAMA_LOG_WARN("\n\t%s: failed to save progress to %s (rename error), kept in %s\n", func, checkpoint_file.c_str(), tmp.c_str());
-            return;
-        }
-
-        LLAMA_LOG_INFO("\t%s: saved target progress for %zu tensors to %s\n", func, all_tensors.size(), checkpoint_file.c_str());
-    };
-
-    // Load vector<type_choice> state from disk
-    auto load_state = [&]() -> std::unordered_map<std::string, type_choice> {
-        std::ifstream ifs(checkpoint_file, std::ios::binary);
-        if (!ifs) { return {}; }
-
-        uint64_t magic = 0;
-        uint64_t id = 0;
-        ifs.read((char *)& magic, sizeof(magic));
-        ifs.read((char *)& id, sizeof(id));
-        if (id != model_id) {
-            LLAMA_LOG_WARN("%s: state file does not match this model, imatrix or pruned layers, ignoring\n", func);
-            return {};
-        }
-
-        if (magic != STATE_MAGIC) {
-            LLAMA_LOG_WARN("%s: invalid state file, ignoring\n", func);
-            return {};
-        }
-
-        std::unordered_map<std::string, type_choice> out;
-        uint64_t n = 0;
-        ifs.read((char *)& n, sizeof(n));
-        for (uint64_t i = 0; i < n; ++i) {
-            if (!ifs.good()) { break; }
-            uint32_t len = 0;
-            ifs.read((char *)& len, sizeof(len));
-            if (len >= GGML_MAX_NAME) {
-                LLAMA_LOG_WARN("%s: state file name length exceeds limits, ignoring\n", func);
-                return {};
-            }
-            std::string name(len, '\0');
-            ifs.read(name.data(), len);
-
-            type_choice si;
-            uint64_t sz = 0;
-            ifs.read((char *)& sz, sizeof(sz));
-            if (!ifs.good()) { break; }
-            if (sz == 0 || sz > std::size(quant_types)) {
-                LLAMA_LOG_WARN("%s: candidate count out of range, ignoring state file\n", func);
-                return {};
-            }
-            ifs.read((char *)& si.choice, sizeof(si.choice));
-            ifs.read((char *)& si.min_bpw, sizeof(si.min_bpw));
-            ifs.read((char *)& si.max_bpw, sizeof(si.max_bpw));
-            uint64_t ne = 0;
-            ifs.read((char *)& ne, sizeof(ne));
-            si.n_elements = (size_t)ne;
-
-            si.candidates.resize(sz);
-            for (auto & cd : si.candidates) {
-                if (!ifs.good()) { break; }
-                int32_t t = 0;
-                uint64_t b = 0;
-                ifs.read((char *)& t, sizeof(t));
-                if (!ifs.good()) { break; }
-                if (std::find(std::begin(quant_types), std::end(quant_types), t) == std::end(quant_types)) {
-                    LLAMA_LOG_WARN("%s: candidate type is not in the selection pool, ignoring state file\n", func);
-                    return {};
-                }
-                cd.type = (ggml_type)t;
-                ifs.read((char *)& cd.bpw, sizeof(cd.bpw));
-                ifs.read((char *)& b, sizeof(b));
-                cd.bytes = (size_t)b;
-                ifs.read((char *)& cd.error, sizeof(cd.error));
-            }
-
-            out.emplace(std::move(name), std::move(si));
-        }
-
-        if (!ifs.good()) {
-            LLAMA_LOG_WARN("%s: state file truncated or read error, ignoring\n", func);
-            return {};
-        }
-
-        LLAMA_LOG_INFO("\t%s: using %s (data for %zu tensors loaded)\n", func, checkpoint_file.c_str(), out.size());
-        return out;
-    };
-
-    // Check for interruptions and try save progress
-    auto throw_if_aborted = [&](const std::vector<type_choice> & all_tensors) {
-        if (interrupted) {
-            if (qs.params->state_file) {
-                if (qs.has_ignored_types) {
-                    LLAMA_LOG_WARN("\n\t%s: interrupted; state checkpoint is not written while --target-exclude is active\n", func);
-                } else {
-                    LLAMA_LOG_INFO("\n\t%s: interrupted, saving progress for %zu tensors to %s\n", func, all_tensors.size(), checkpoint_file.c_str());
-                    save_state(all_tensors);
-                }
-            } else {
-                LLAMA_LOG_INFO("\n\t%s: interrupted\n", func);
-            }
-
-            throw std::runtime_error("interrupted");
-        }
-    };
-
-    // Quality metrics
-    struct quant_error {
-        double error = std::numeric_limits<double>::infinity();
-        double mse = 0.0;
-        double wce = 0.0;
-    };
-
-    // Pre-calculated stats for MSE
-    struct mse_cache {
-        std::vector<double> row_sq_norm;
-    };
-
-    // Pre-calculated stats for WCE
-    struct wce_cache {
-        std::vector<double> row_sq_norm;
-    };
-
-    // Determine optimization strategy
-    auto is_angle_sensitive = [](const std::string & name) -> bool {
-        return name.find("attn_q.weight") != std::string::npos ||
-               name.find("attn_k.weight") != std::string::npos ||
-               name.find("attn_qkv.weight") != std::string::npos ||
-               name.find("attn_q_a.weight") != std::string::npos ||
-               name.find("attn_q_b.weight") != std::string::npos;
-    };
-
-    // Tensors sensitive to distortion in dot-product/inner-product calculations (TurboQuant)
-    auto is_inner_product_sensitive = [](const std::string & name) -> bool {
-        // Query/Key and variants (fused, latent, and enc/dec)
-        if (name.find("attn_q") != std::string::npos || name.find("attn_k") != std::string::npos) { return true; }
-        // Attention Output and variants (standard, enc/dec, cross-attn)
-        if (name.find("attn_o") != std::string::npos) { return true; }
-        // Value and variants
-        if (name.find("attn_v") != std::string::npos) { return true; }
-
-        return false;
-    };
-
-    // Estimate error for a given type using a sampled subset of rows
-    auto compute_quant_error = [&](
-        const ggml_tensor * t,
-        const ggml_type quant_type,
-        const std::vector<float> & f32_sample,
-        const std::vector<int64_t> & rows_sample,
-        const float * values_sample,
-        const float * activations_sample,
-        std::vector<uint8_t> & quantized_buffer,
-        std::vector<float> & dequantized_buffer,
-        const wce_cache * ref_wce = nullptr,
-        const mse_cache * ref_mse = nullptr,
-        const float * values_winsorized = nullptr
-    ) -> quant_error
-    {
-        const int64_t n_per_row = t->ne[0];
-        const int64_t ne2 = t->ne[2] > 0 ? t->ne[2] : 1;
-        const size_t sample_elems = f32_sample.size();
-        const size_t sample_rows = n_per_row > 0 ? sample_elems / (size_t)n_per_row : 0;
-
-        quant_error qe;
-        if (sample_rows == 0) {
-            qe.error = 0.0;
-            return qe;
-        }
-
-        const size_t row_sz = ggml_row_size(quant_type, n_per_row);
-        constexpr size_t SAFETY_PADDING = 256;
-        if (quantized_buffer.size() < row_sz + SAFETY_PADDING) { quantized_buffer.resize(row_sz + SAFETY_PADDING); }
-        if (dequantized_buffer.size() < (size_t)n_per_row) { dequantized_buffer.resize((size_t)n_per_row); }
-
-        const ggml_type_traits * traits = ggml_get_type_traits(quant_type);
-        if (!traits || !traits->to_float) { return qe; }
-
-        auto quant_dequant_row = [&](const float * src, float * dst, const float * v) {
-            ggml_quantize_chunk(quant_type, src, quantized_buffer.data(), 0, 1, n_per_row, v);
-            if (quant_type == GGML_TYPE_F16) { ggml_fp16_to_fp32_row((const ggml_fp16_t *)quantized_buffer.data(), dst, (int)n_per_row); }
-            else if (quant_type == GGML_TYPE_BF16) { ggml_bf16_to_fp32_row((const ggml_bf16_t *)quantized_buffer.data(), dst, (int)n_per_row); }
-            else { traits->to_float(quantized_buffer.data(), dst, (int)n_per_row); }
-        };
-
-        const bool has_vals = values_sample != nullptr;
-        const bool has_acts = activations_sample != nullptr;
-        const bool use_wce = has_acts && has_vals && is_angle_sensitive(t->name);
-        const float * valw = values_winsorized ? values_winsorized : values_sample;
-
-        // Sampled stats for MSE
-        std::vector<double> local_row_sq_norm;
-        const std::vector<double> * ptr_row_sq_norm = nullptr;
-
-        // Setup reference stats pointers for MSE
-        if (!use_wce) {
-            if (ref_mse) {
-                ptr_row_sq_norm = & ref_mse->row_sq_norm;
-            } else {
-                local_row_sq_norm.reserve(sample_rows);
-                size_t off = 0;
-                for (int64_t s = 0; s < ne2; ++s) {
-                    const int64_t rs = rows_sample[s];
-                    const float * val = has_vals ? valw + s * n_per_row : nullptr;
-                    const float * act = has_acts ? activations_sample + s * n_per_row : nullptr;
-                    for (int64_t r = 0; r < rs; ++r) {
-                        const float * x = f32_sample.data() + off;
-                        double sum = 0.0;
-                        double bias_sum = 0.0;
-                        if (val && act) {
-                            for (int64_t j = 0; j < n_per_row; ++j) {
-                                const double act_j = act[j];
-                                const double variance = std::max(0.0, (double)val[j] - act_j * act_j);
-                                sum += variance * x[j] * x[j];
-                                bias_sum += act_j * x[j];
-                            }
-                            sum += bias_sum * bias_sum;
-                        } else if (val) {
-                            for (int64_t j = 0; j < n_per_row; ++j) { sum += std::max(0.0f, val[j]) * x[j] * x[j]; }
-                        } else {
-                            for (int64_t j = 0; j < n_per_row; ++j) { sum += x[j] * x[j]; }
-                        }
-
-                        local_row_sq_norm.push_back(sum);
-                        off += (size_t)n_per_row;
-                    }
-                }
-
-                ptr_row_sq_norm = & local_row_sq_norm;
-            }
-        }
-
-        // Helper for trimmed mean
-        auto trimmed_mean = [](std::vector<double> & v) -> double {
-            const auto n = v.size();
-            if (n == 0) { return 0.0; }
-            if (n < 100) { return std::accumulate(v.begin(), v.end(), 0.0) / (double)n; }
-            const auto k = (size_t)((double)n * 0.01); // trim 1% from each end
-            std::nth_element(v.begin(), v.begin() + k, v.end());
-            std::nth_element(v.begin() + k, v.end() - k, v.end());
-            return std::accumulate(v.begin() + k, v.end() - k, 0.0) / std::max(1.0, (double)(n - 2 * k));
-        };
-
-        // Weighted Cosine Error (WCE)
-        if (use_wce) {
-            double total_cos_error = 0.0;
-            size_t off = 0;
-            size_t sample_idx = 0;
-
-            const std::vector<double> * cached_norm_x = ref_wce && !ref_wce->row_sq_norm.empty() ? & ref_wce->row_sq_norm : nullptr;
-
-            for (int64_t s = 0; s < ne2; ++s) {
-                const int64_t rs = rows_sample[s];
-                if (rs == 0) { continue; }
-
-                const float * v  = values_sample + s * n_per_row;
-                const float * vw = valw + s * n_per_row;
-                double slice_sum = 0.0;
-
-                for (int64_t r = 0; r < rs; ++r, ++sample_idx) {
-                    const float * wx = f32_sample.data() + off;
-                    float * wy = dequantized_buffer.data();
-                    quant_dequant_row(wx, wy, v);
-
-                    double dot = 0.0;
-                    double ny = 0.0;
-                    double nx = 0.0;
-                    const bool calc_nx = !cached_norm_x;
-
-                    if (calc_nx) {
-                        for (int64_t j = 0; j < n_per_row; ++j) {
-                            const double w = std::max(0.0f, vw[j]);
-                            const double xj = wx[j];
-                            const double yj = wy[j];
-                            const double yw = yj * w;
-                            dot += xj * yw;
-                            ny += yj * yw;
-                            nx += xj * xj * w;
-                        }
-                    } else {
-                        nx = (* cached_norm_x)[sample_idx];
-                        for (int64_t j = 0; j < n_per_row; ++j) {
-                            const double w = std::max(0.0f, vw[j]);
-                            const double yj = wy[j];
-                            const double yw = yj * w;
-                            dot += (double) wx[j] * yw;
-                            ny += yj * yw;
-                        }
-                    }
-
-                    // Cosine Distance
-                    double cos_sim;
-                    const double norm_prod = nx * ny;
-
-                    if (norm_prod <= EPSILON) { cos_sim = nx <= EPSILON && ny <= EPSILON ? 1.0 : 0.0; }
-                    else { cos_sim = dot / std::sqrt(norm_prod); }
-
-                    if (cos_sim > 1.0) { cos_sim = 1.0; }
-                    else if (cos_sim < -1.0) { cos_sim = -1.0; }
-
-                    slice_sum += 1.0 - cos_sim;
-                    off += (size_t) n_per_row;
-                }
-
-                const double nrows = t->ne[1];
-                total_cos_error += slice_sum / (double)rs * (double)nrows;
-            }
-
-            qe.wce = total_cos_error;
-            qe.error = qe.wce;
-            return qe;
-        }
-
-        // Expected Output Error MSE (EOE-MSE)
-        size_t off = 0;
-        size_t row_idx = 0;
-        double total_wmse = 0.0;
-
-        for (int64_t s = 0; s < ne2; ++s) {
-            const int64_t rs = rows_sample[s];
-            if (rs == 0) { continue; }
-
-            const float * val  = has_vals ? values_sample + s * n_per_row : nullptr;
-            const float * mval = has_vals ? valw + s * n_per_row : nullptr;
-            const float * act  = has_acts ? activations_sample + s * n_per_row : nullptr;
-
-            std::vector<double> slice_mse_norm;
-            slice_mse_norm.reserve(rs);
-
-            for (int64_t r = 0; r < rs; ++r, ++row_idx) {
-                const float * x = f32_sample.data() + off;
-                float * y = dequantized_buffer.data();
-                quant_dequant_row(x, y, val);
-
-                double w_err = 0.0;
-                double bias_num = 0.0;
-
-                if (mval && act) {
-                    for (int64_t j = 0; j < n_per_row; ++j) {
-                        const double w = std::max(0.0f, mval[j]);
-                        const double a = act[j];
-                        const double e = (double)y[j] - (double)x[j];
-                        w_err += w * e * e;
-                        bias_num += a * e;
-                    }
-                    w_err += bias_num * bias_num;
-                } else if (mval) {
-                    for (int64_t j = 0; j < n_per_row; ++j) {
-                        const double w = std::max(0.0f, mval[j]);
-                        const double e = (double)y[j] - (double)x[j];
-                        w_err += w * e * e;
-                    }
-                } else {
-                    for (int64_t j = 0; j < n_per_row; ++j) {
-                        const double e = (double)y[j] - (double)x[j];
-                        w_err += e * e;
-                    }
-                }
-
-                const double rsn = (* ptr_row_sq_norm)[row_idx];
-                const double m_norm = rsn > EPSILON ? w_err / rsn : 0.0;
-                slice_mse_norm.push_back(std::isfinite(m_norm) ? m_norm : LQ_INFINITE);
-
-                off += (size_t)n_per_row;
-            }
-
-            const int64_t nrows = t->ne[1];
-            const double slice_mean_mse = trimmed_mean(slice_mse_norm) * (double)nrows;
-
-            total_wmse += slice_mean_mse;
-        }
-
-        qe.mse = total_wmse;
-        qe.error = total_wmse;
-        return qe;
-    };
-
-    std::unordered_map<std::string, type_choice> bpw_data;
-    if (qs.params->state_file && !checkpoint_file.empty()) { bpw_data = load_state(); }
-
-    auto has_side_data = [&](const auto * m, const std::string & name, const int64_t n2, const int64_t n_per_row) {
-        if (!m) { return false; }
-        auto it = m->find(name);
-        if (it == m->end()) { return false; }
-        const size_t req = (size_t) n2 * (size_t) n_per_row;
-        const size_t sz = it->second.size();
-        return sz == req || sz == (size_t) n_per_row;
-    };
-
-    // Look up stats used by CNIF
-    enum { ENERGY, H_NORM, L2_DIST, COSSIM, PCC, N_STATS };
-    const char * stat_names[N_STATS] = { "sum_sq", "h_norm", "l2_dist", "cossim", "pearson" };
-    size_t stat_pos[N_STATS] = {};
-    size_t min_stats = 0;
-    bool use_cnif = statistics_data && !statistics_data->empty();
-    for (int i = 0; use_cnif && i < N_STATS; ++i) {
-        const size_t n = stats_schema ? stats_schema->size() : 0;
-        size_t p = 0;
-        while (p < n && (* stats_schema)[p] != stat_names[i]) { ++p; }
-        if (p == n) {
-            LLAMA_LOG_WARN("%s: statistics have no %s metric, skipping CNIF; model quality may be compromised\n", func, stat_names[i]);
-            use_cnif = false;
-        }
-        stat_pos[i] = p;
-        min_stats = std::max(min_stats, p + 1);
+    const int64_t vm = (int64_t) a.size() / n;
+    if (vm < 2) {
+        return unknown;
     }
 
-    // Precompute the Centered‑Normalized Importance Factor (CNIF)
-    std::unordered_map<std::string, float> cnif_scores;
-    if (use_cnif) {
-        struct tensor_score {
-            std::string name;
-            float score = 0.0f;
-        };
-
-        auto corr_error = [](float x) {
-            if (!std::isfinite(x)) { return 0.0f; }
-            return 1.0f - std::abs(std::clamp(x, -1.0f, 1.0f));
-        };
-
-        auto sort_scores = [](std::vector<tensor_score> & scores) {
-            std::sort(scores.begin(), scores.end(), [](const tensor_score & a, const tensor_score & b) {
-                return a.score < b.score || (a.score == b.score && a.name < b.name);
-            });
-        };
-
-        auto median = [](const auto & values, auto get_value) {
-            const size_t mid = values.size() / 2;
-            if (values.size() % 2 != 0) { return get_value(values[mid]); }
-            return 0.5f * (get_value(values[mid - 1]) + get_value(values[mid]));
-        };
-
-        auto rank = [&](std::vector<tensor_score> & scores, const float beta) {
-            if (scores.empty()) { return; }
-
-            sort_scores(scores);
-
-            if (scores.size() == 1) {
-                cnif_scores[scores[0].name] = 1.0f;
-                return;
-            }
-
-            for (size_t i = 0; i < scores.size();) {
-                size_t j = i + 1;
-                while (j < scores.size() && std::abs(scores[j].score - scores[i].score) <= 1e-6f) { ++j; }
-
-                const float p = 0.5f * (float)(i + j - 1) / (float)(scores.size() - 1);
-                const float scale = std::exp(beta * (2.0f * p - 1.0f));
-                for (size_t k = i; k < j; ++k) { cnif_scores[scores[k].name] = scale; }
-                i = j;
-            }
-        };
-
-        auto cnif = [&](std::vector<tensor_score> & scores, const float beta) {
-            constexpr size_t min_scores = 8;
-            constexpr float eps = 1e-6f;
-            constexpr float mad_factor = 1.4826f; // Median Absolute Deviation estimator for normal distributions
-
-            if (scores.size() < min_scores) {
-                rank(scores, beta);
-                return;
-            }
-
-            sort_scores(scores);
-
-            const float med = median(scores, [](const tensor_score & s) { return s.score; });
-            std::vector<float> deviations;
-            deviations.reserve(scores.size());
-            for (const auto & score : scores) { deviations.push_back(std::abs(score.score - med)); }
-
-            std::sort(deviations.begin(), deviations.end());
-            const float mad = median(deviations, [](float x) { return x; });
-            if (mad <= eps) {
-                rank(scores, beta);
-                return;
-            }
-
-            const float inv_scale = 1.0f / (mad_factor * mad + eps);
-            for (const auto & score : scores) {
-                const float z = std::clamp((score.score - med) * inv_scale, -4.0f, 4.0f);
-                cnif_scores[score.name] = std::exp(beta * std::tanh(0.8f * z));
-            }
-        };
-
-        std::vector<tensor_score> mse_scores;
-        std::vector<tensor_score> wce_scores;
-        mse_scores.reserve(tensors.size());
-        wce_scores.reserve(tensors.size());
-        cnif_scores.reserve(tensors.size());
-
-        for (const auto * tw : tensors) {
-            const ggml_tensor * tensor = tw->tensor;
-            if (!can_quantize(tensor)) { continue; }
-
-            const std::string name = remap_imatrix(ggml_get_name(tensor), mapped);
-            auto it = statistics_data->find(name);
-            if (it == statistics_data->end() || it->second.size() < min_stats) { continue; }
-
-            // Heads have no previous-layer counterpart so they stay outside the pool at cnif = 1.0
-            if (tensor_name_match_token_embd(ggml_get_name(tensor)) || tensor_name_match_output_weight(ggml_get_name(tensor))) { continue; }
-
-            const auto & ts = it->second;
-            const float h_norm = std::isfinite(ts[stat_pos[H_NORM]]) ? std::clamp(ts[stat_pos[H_NORM]], 0.0f, 100.0f) : 100.0f;
-            const float concentration = 1.0f - h_norm / 100.0f;
-            const float energy = std::isfinite(ts[stat_pos[ENERGY]]) ? std::max(0.0f, ts[stat_pos[ENERGY]]) : 0.0f;
-            const float l2_dist = std::isfinite(ts[stat_pos[L2_DIST]]) ? std::max(0.0f, ts[stat_pos[L2_DIST]]) : 0.0f;
-            const float rel_l2 = l2_dist / (std::sqrt(energy) + EPSILON);
-            const float density = rel_l2 / (1.0f + rel_l2);
-            const float fragility = 0.5f * (corr_error(ts[stat_pos[COSSIM]]) + corr_error(ts[stat_pos[PCC]]));
-
-            const int64_t n_per_row = tensor->ne[0];
-            const int64_t ne2 = tensor->ne[2] > 0 ? tensor->ne[2] : 1;
-            const bool has_vals = has_side_data(values_data, name, ne2, n_per_row);
-            const bool has_acts = has_side_data(activations_data, name, ne2, n_per_row);
-            const bool use_wce = has_vals && has_acts && is_angle_sensitive(name);
-
-            // parameters tuned for better results at low bitrates (<= 4.5 bits)
-            const float score = use_wce
-                ? 0.75f * concentration + 0.15f * density + 0.10f * fragility
-                : 0.40f * concentration + 0.35f * density + 0.25f * fragility;
-
-            auto & scores = use_wce ? wce_scores : mse_scores;
-            scores.push_back({ name, score });
-        }
-
-        cnif(mse_scores, 0.40f);
-        cnif(wce_scores, 0.25f);
-    }
-
-    // Outlier mitigation (simulate TurboQuant rotation)
-    auto outlier_smoothing = [&](const std::vector<float>& src, std::vector<float>& dst, const int64_t n_rows, const int64_t len) {
-        dst.resize(src.size());
-        for (int64_t r = 0; r < n_rows; ++r) {
-            const float* src_row = src.data() + r * len;
-            float* dst_row = dst.data() + r * len;
-
-            // Fast variance estimation
-            double mean_d = 0.0;
-            double M2 = 0.0;
-            for (int64_t i = 0; i < len; ++i) {
-                double delta = src_row[i] - mean_d;
-                mean_d += delta / (i + 1);
-                M2 += delta * (src_row[i] - mean_d);
-            }
-
-            const float mean = mean_d;
-            float variance = M2 / len;
-            const float std_dev = std::sqrt(std::max(0.0f, variance));
-
-            // Clip at 4 standard deviations to simulate the effect of rotation spreading the outlier energy
-            float clip_val = 4.0f * std_dev;
-
-            if (clip_val > 1e-4f) {
-                for (int64_t i = 0; i < len; ++i) { dst_row[i] = std::clamp(src_row[i], mean - clip_val, mean + clip_val); }
-            } else {
-                std::memcpy(dst_row, src_row, len * sizeof(float));
+    // X * B, or X^T * B when transposed: X is rows_x x cols_x, B has cols_b columns
+    const auto product = [](const std::vector<float> & x, int64_t rows_x, int64_t cols_x, bool transposed, const std::vector<float> & b, int64_t cols_b) {
+        const int64_t rows = transposed ? cols_x : rows_x;
+        const int64_t len  = transposed ? rows_x : cols_x;
+        std::vector<float> c((size_t) rows * cols_b, 0.0f);
+        for (int64_t i = 0; i < rows; ++i) {
+            float * c_row = c.data() + i * cols_b;
+            for (int64_t l = 0; l < len; ++l) {
+                const float x_il = transposed ? x[l * cols_x + i] : x[i * cols_x + l];
+                if (x_il == 0.0f) {
+                    continue;
+                }
+                const float * b_row = b.data() + l * cols_b;
+                for (int64_t j = 0; j < cols_b; ++j) {
+                    c_row[j] += x_il * b_row[j];
+                }
             }
         }
+        return c;
     };
 
-    // HMT Randomized SVD condition number estimator: kappa = sigma 1 / sigma 20. See https://arxiv.org/abs/0909.4061
-    auto randomized_svd_condition_number = [&](const std::vector<float> & f32_sample, const int64_t n_per_row, const int64_t total_rows_sampled) -> float {
-        constexpr int64_t target_rank = 25;
-        constexpr int64_t k = 20;   // 20th singular value for condition number estimation
-        constexpr float eps_norm = 1e-8f;
-        constexpr float eps_eig = EPSILON;
-        constexpr int jacobi_sweeps = 20;
-        if (total_rows_sampled < 1 || n_per_row < 1) { return LQ_INFINITE; }
-
-        const int64_t m = total_rows_sampled;
-        const int64_t n = n_per_row;
-
-        // Jacobi eigenvalue decomposition for symmetric matrix
-        auto jacobi_diag = [&](std::vector<float> & A, const int64_t dim, const int max_sweeps) {
-            for (int sweep = 0; sweep < max_sweeps; ++sweep) {
-                bool converged = true;
-                for (int64_t p = 0; p < dim - 1; ++p) {
-                    for (int64_t q = p + 1; q < dim; ++q) {
-                        const float app = A[p * dim + p];
-                        const float aqq = A[q * dim + q];
-                        const float apq = A[p * dim + q];
-                        if (std::abs(apq) <= eps_eig) { continue; }
-                        converged = false;
-
-                        const float tau = (aqq - app) / (2.0f * apq);
-                        const float t   = tau >= 0.0f
-                            ? 1.0f / (tau + std::sqrt(1.0f + tau * tau))
-                            : -1.0f / (-tau + std::sqrt(1.0f + tau * tau));
-                        const float c   = 1.0f / std::sqrt(1.0f + t * t);
-                        const float s   = c * t;
-
-                        A[p * dim + p] = app - t * apq;
-                        A[q * dim + q] = aqq + t * apq;
-                        A[p * dim + q] = 0.0f;
-                        A[q * dim + p] = 0.0f;
-
-                        for (int64_t r = 0; r < dim; ++r) {
-                            if (r == p || r == q) { continue; }
-                            const float arp = A[r * dim + p];
-                            const float arq = A[r * dim + q];
-                            A[r * dim + p] = c * arp - s * arq;
-                            A[p * dim + r] = A[r * dim + p];
-                            A[r * dim + q] = s * arp + c * arq;
-                            A[q * dim + r] = A[r * dim + q];
-                        }
-                    }
-                }
-
-                if (converged) { break; }
+    // the columns of Y (rows x cols) made orthonormal by modified Gram-Schmidt; a dependent column becomes zero
+    const auto orthonormal = [&](const std::vector<float> & y, int64_t rows, int64_t cols) {
+        std::vector<float> q((size_t) rows * cols, 0.0f);
+        std::vector<float> v(rows);
+        for (int64_t j = 0; j < cols; ++j) {
+            for (int64_t i = 0; i < rows; ++i) {
+                v[i] = y[i * cols + j];
             }
-        };
-
-        auto matmul_a = [&](
-            const std::vector<float> & A, const int64_t rows_a,
-            const int64_t cols_a, const std::vector<float> & B,
-            const int64_t cols_b, std::vector<float> & C
-        )
-        {
-            C.assign((size_t)rows_a * (size_t)cols_b, 0.0f);
-            for (int64_t i = 0; i < rows_a; ++i) {
-                const size_t i_a = (size_t)i * (size_t)cols_a;
-                const size_t i_c = (size_t)i * (size_t)cols_b;
-                for (int64_t l = 0; l < cols_a; ++l) {
-                    const float aik = A[i_a + (size_t)l];
-                    if (aik == 0.0f) { continue; }
-                    const size_t k_b = (size_t)l * (size_t)cols_b;
-                    for (int64_t j = 0; j < cols_b; ++j) {
-                        C[i_c + (size_t)j] += aik * B[k_b + (size_t)j];
-                    }
-                }
-            }
-        };
-
-        // C = A^T * B  (A is rows_a x cols_a, B is rows_a x cols_b, C is cols_a x cols_b)
-        auto matmul_b = [&](
-            const std::vector<float> & A,
-            const int64_t rows_a,
-            const int64_t cols_a,
-            const std::vector<float> & B, const int64_t cols_b,
-            std::vector<float> & C
-        )
-        {
-            C.assign((size_t)cols_a * (size_t)cols_b, 0.0f);
-            for (int64_t i = 0; i < cols_a; ++i) {
-                const size_t i_c = (size_t)i * (size_t)cols_b;
-                for (int64_t l = 0; l < rows_a; ++l) {
-                    const float aki = A[(size_t)l * (size_t)cols_a + (size_t)i];
-                    if (aki == 0.0f) { continue; }
-                    const size_t k_b = (size_t)l * (size_t)cols_b;
-                    for (int64_t j = 0; j < cols_b; ++j) {
-                        C[i_c + (size_t)j] += aki * B[k_b + (size_t)j];
-                    }
-                }
-            }
-        };
-
-        // Modified Gram-Schmidt QR Decomposition. Q gets orthonormal columns from Y (Y is rows x cols)
-        auto mgs_qr = [&](
-            const std::vector<float> & Y,
-            const int64_t rows, const int64_t cols,
-            std::vector<float> & Q
-        )
-        {
-            Q.assign((size_t)rows * (size_t)cols, 0.0f);
-            std::vector<float> v(rows);
-            for (int64_t j = 0; j < cols; ++j) {
+            for (int64_t p = 0; p < j; ++p) {
+                double dot = 0.0;
                 for (int64_t i = 0; i < rows; ++i) {
-                    v[i] = Y[(size_t)i * (size_t)cols + (size_t)j];
+                    dot += (double) v[i] * (double) q[i * cols + p];
                 }
-
-                for (int64_t b = 0; b < j; ++b) {
-                    double dot = 0.0;
-                    for (int64_t i = 0; i < rows; ++i) {
-                        dot += (double)v[i] * (double)Q[(size_t)i * (size_t)cols + (size_t)b];
-                    }
-                    for (int64_t i = 0; i < rows; ++i) {
-                        v[i] -= (float)dot * Q[(size_t)i * (size_t)cols + (size_t)b];
-                    }
-                }
-
-                double norm_sq = 0.0;
                 for (int64_t i = 0; i < rows; ++i) {
-                    norm_sq += (double)v[i] * (double)v[i];
-                }
-
-                const float norm = std::sqrt((float)norm_sq);
-                if (norm > eps_norm) {
-                    const float inv = 1.0f / norm;
-                    for (int64_t i = 0; i < rows; ++i) {
-                        Q[(size_t)i * (size_t)cols + (size_t)j] = v[i] * inv;
-                    }
+                    v[i] -= (float) dot * q[i * cols + p];
                 }
             }
-        };
-
-        // Filter and row-normalize valid rows (exclude NaN/Inf and near zero norm rows)
-        std::vector<float> norm_matrix;
-        norm_matrix.reserve((size_t)m * (size_t)n);
-        for (int64_t r = 0; r < m; ++r) {
-            const float * row = f32_sample.data() + r * n;
-            double l2_sq = 0.0;
-            for (int64_t j = 0; j < n; ++j) {
-                const float val = row[j];
-                if (!std::isfinite(val)) { l2_sq = -1.0; break; }
-                l2_sq += (double)val * (double)val;
+            double sq = 0.0;
+            for (int64_t i = 0; i < rows; ++i) {
+                sq += (double) v[i] * (double) v[i];
             }
-
-            if (l2_sq < 0.0) { continue; }
-            const float l2 = std::sqrt((float)l2_sq);
-            if (l2 <= eps_norm) { continue; }
-            const float inv_l2 = 1.0f / l2;
-            const size_t cur = norm_matrix.size();
-            norm_matrix.resize(cur + (size_t)n);
-            float * dst = norm_matrix.data() + cur;
-            for (int64_t j = 0; j < n; ++j) { dst[j] = row[j] * inv_l2; }
+            const float length = std::sqrt((float) sq);
+            if (length > eps_norm) {
+                for (int64_t i = 0; i < rows; ++i) {
+                    q[i * cols + j] = v[i] * (1.0f / length);
+                }
+            }
         }
+        return q;
+    };
 
-        const int64_t valid_m = (int64_t)norm_matrix.size() / n;
-        if (valid_m < 2) { return LQ_INFINITE; }
-        const bool hmt_direct = valid_m >= target_rank;
-        const bool hmt_transpose = !hmt_direct && n >= target_rank;
-
-        // Deterministic random Gaussian projection using Golden Ratio * Random Scrambling Hashing
-        std::mt19937 rng((uint64_t)(n_per_row * 0x9E3779B97F4A7C15ULL + valid_m * 0xBF58476D1CE4E5B9ULL));
-        std::normal_distribution<float> normal(0.0f, 1.0f);
-
-        // Estimate the condition number (kappa)
-        auto condition_number = [&](const std::vector<float> & eigenvalues) -> float {
-            if ((int64_t)eigenvalues.size() < k) { return LQ_INFINITE; }
-            const float sigma_max = std::sqrt(std::max(0.0f, eigenvalues[0]));
-            const float sigma_min = std::sqrt(std::max(0.0f, eigenvalues[k - 1]));
-            if (sigma_min <= eps_eig) { return LQ_INFINITE; }
-
-            return sigma_max / sigma_min;
-        };
-
-        if (hmt_direct) {
-            // HMT on A (valid_m x n) with q=1 power iteration
-            std::vector<float> Omega((size_t)n * (size_t)target_rank);
-            for (auto & v : Omega) { v = normal(rng); }
-
-            std::vector<float> Y0;
-            std::vector<float> Z;
-            std::vector<float> Y1;
-            std::vector<float> Q;
-            std::vector<float> B;
-            std::vector<float> C;
-            matmul_a(norm_matrix, valid_m, n, Omega, target_rank, Y0);  // Y0 = A * Omega
-            matmul_b(norm_matrix, valid_m, n, Y0, target_rank, Z);      // Z = A^T * Y0
-            matmul_a(norm_matrix, valid_m, n, Z, target_rank, Y1);      // Y1 = A * Z
-            mgs_qr(Y1, valid_m, target_rank, Q);
-            matmul_b(Q, valid_m, target_rank, norm_matrix, n, B);       // B = Q^T * A
-
-            // C = B * B^T (target_rank x target_rank)
-            C.assign((size_t)target_rank * (size_t)target_rank, 0.0f);
-            for (int64_t i = 0; i < target_rank; ++i) {
-                for (int64_t j = 0; j < target_rank; ++j) {
-                    double sum = 0.0;
-                    for (int64_t l = 0; l < n; ++l) {
-                        sum += (double)B[(size_t)i * (size_t)n + (size_t)l] * (double)B[(size_t)j * (size_t)n + (size_t)l];
-                    }
-
-                    C[(size_t)i * (size_t)target_rank + (size_t)j] = (float)sum;
-                }
-            }
-
-            jacobi_diag(C, target_rank, jacobi_sweeps);
-            std::vector<float> eigenvalues;
-            eigenvalues.reserve(target_rank);
-            for (int64_t i = 0; i < target_rank; ++i) { eigenvalues.push_back(C[i * target_rank + i]); }
-            std::sort(eigenvalues.begin(), eigenvalues.end(), std::greater<float>());
-
-            return condition_number(eigenvalues);
-        }
-
-        if (hmt_transpose) {
-            // HMT on A^T (n x valid_m) with q=1 power iteration
-            std::vector<float> Omega((size_t)valid_m * (size_t)target_rank);
-            for (auto & v : Omega) { v = normal(rng); }
-
-            std::vector<float> Y0;
-            std::vector<float> Z;
-            std::vector<float> Y1;
-            std::vector<float> Q;
-            std::vector<float> B;
-            std::vector<float> C;
-            matmul_b(norm_matrix, valid_m, n, Omega, target_rank, Y0);   // Y0 = A^T * Omega
-            matmul_a(norm_matrix, valid_m, n, Y0, target_rank, Z);       // Z = A * Y0
-            matmul_b(norm_matrix, valid_m, n, Z, target_rank, Y1);       // Y1 = A^T * Z
-            mgs_qr(Y1, n, target_rank, Q);
-
-            // B = Q^T * A^T  (target_rank x valid_m)
-            B.assign((size_t)target_rank * (size_t)valid_m, 0.0f);
-            for (int64_t j = 0; j < target_rank; ++j) {
-                for (int64_t k = 0; k < valid_m; ++k) {
-                    double sum = 0.0;
-                    for (int64_t i = 0; i < n; ++i) {
-                        sum += (double)Q[(size_t)i * (size_t)target_rank + (size_t)j] * (double)norm_matrix[(size_t)k * (size_t)n + (size_t)i];
-                    }
-
-                    B[(size_t)j * (size_t)valid_m + (size_t)k] = (float)sum;
-                }
-            }
-
-            // C = B * B^T (target_rank x target_rank)
-            C.assign((size_t)target_rank * (size_t)target_rank, 0.0f);
-            for (int64_t i = 0; i < target_rank; ++i) {
-                for (int64_t j = 0; j < target_rank; ++j) {
-                    double sum = 0.0;
-                    for (int64_t l = 0; l < valid_m; ++l) {
-                        sum += (double)B[(size_t)i * (size_t)valid_m + (size_t)l] * (double)B[(size_t)j * (size_t)valid_m + (size_t)l];
-                    }
-
-                    C[(size_t)i * (size_t)target_rank + (size_t)j] = (float)sum;
-                }
-            }
-
-            jacobi_diag(C, target_rank, jacobi_sweeps);
-            std::vector<float> eigenvalues;
-            eigenvalues.reserve(target_rank);
-            for (int64_t i = 0; i < target_rank; ++i) { eigenvalues.push_back(C[i * target_rank + i]); }
-            std::sort(eigenvalues.begin(), eigenvalues.end(), std::greater<float>());
-
-            return condition_number(eigenvalues);
-        }
-
-        // Fallback: full thin SVD via Gram matrix of smaller dimension + Jacobi
-        const bool gram_rows = valid_m <= n;
-        if (gram_rows) {
-            const int64_t gram_dim = valid_m;
-            std::vector<float> G((size_t)gram_dim * (size_t)gram_dim, 0.0f);
-            for (int64_t i = 0; i < gram_dim; ++i) {
-                for (int64_t j = i; j < gram_dim; ++j) {
-                    double sum = 0.0;
-                    for (int64_t l = 0; l < n; ++l) {
-                        sum += (double)norm_matrix[(size_t)i * (size_t)n + (size_t)l] * (double)norm_matrix[(size_t)j * (size_t)n + (size_t)l];
-                    }
-
-                    G[(size_t)i * (size_t)gram_dim + (size_t)j] = (float)sum;
-                    G[(size_t)j * (size_t)gram_dim + (size_t)i] = (float)sum;
-                }
-            }
-
-            jacobi_diag(G, gram_dim, jacobi_sweeps);
-            std::vector<float> eigenvalues;
-            eigenvalues.reserve(gram_dim);
-            for (int64_t i = 0; i < gram_dim; ++i) { eigenvalues.push_back(G[i * gram_dim + i]); }
-            std::sort(eigenvalues.begin(), eigenvalues.end(), std::greater<float>());
-
-            return condition_number(eigenvalues);
-        }
-
-        // G = A^T * A (n x n)
-        const int64_t gram_dim = n;
-        std::vector<float> G((size_t)gram_dim * (size_t)gram_dim, 0.0f);
-        for (int64_t i = 0; i < gram_dim; ++i) {
-            for (int64_t j = i; j < gram_dim; ++j) {
+    // G[i][j] = sum over l of x(i, l) * x(j, l), where x(i, l) is x[i * step_i + l * step_l]
+    const auto gram = [](const std::vector<float> & x, int64_t dim, int64_t len, int64_t step_i, int64_t step_l) {
+        std::vector<float> g((size_t) dim * dim);
+        for (int64_t i = 0; i < dim; ++i) {
+            for (int64_t j = i; j < dim; ++j) {
                 double sum = 0.0;
-                for (int64_t l = 0; l < valid_m; ++l) {
-                    sum += (double)norm_matrix[(size_t)l * (size_t)n + (size_t)i] * (double)norm_matrix[(size_t)l * (size_t)n + (size_t)j];
+                for (int64_t l = 0; l < len; ++l) {
+                    sum += (double) x[i * step_i + l * step_l] * (double) x[j * step_i + l * step_l];
                 }
+                g[i * dim + j] = g[j * dim + i] = (float) sum;
+            }
+        }
+        return g;
+    };
 
-                G[(size_t)i * (size_t)gram_dim + (size_t)j] = (float)sum;
-                G[(size_t)j * (size_t)gram_dim + (size_t)i] = (float)sum;
+    // sqrt(largest / k-th largest eigenvalue) of the symmetric matrix g, which Jacobi rotations make diagonal in place
+    const auto condition = [&](std::vector<float> & g, int64_t dim) {
+        for (int sweep = 0; sweep < 20; ++sweep) {
+            bool converged = true;
+            for (int64_t p = 0; p < dim - 1; ++p) {
+                for (int64_t q = p + 1; q < dim; ++q) {
+                    const float g_pq = g[p * dim + q];
+                    if (std::abs(g_pq) <= eps_eig) {
+                        continue;
+                    }
+                    converged = false;
+
+                    const float g_pp = g[p * dim + p];
+                    const float g_qq = g[q * dim + q];
+                    const float tau  = (g_qq - g_pp) / (2.0f * g_pq);
+                    const float root = std::sqrt(1.0f + tau * tau);
+                    const float t    = tau >= 0.0f ? 1.0f / (tau + root) : -1.0f / (-tau + root);
+                    const float c    = 1.0f / std::sqrt(1.0f + t * t);
+                    const float s    = c * t;
+
+                    g[p * dim + p] = g_pp - t * g_pq;
+                    g[q * dim + q] = g_qq + t * g_pq;
+                    g[p * dim + q] = g[q * dim + p] = 0.0f;
+
+                    for (int64_t r = 0; r < dim; ++r) {
+                        if (r != p && r != q) {
+                            const float g_rp = g[r * dim + p];
+                            const float g_rq = g[r * dim + q];
+                            g[r * dim + p] = g[p * dim + r] = c * g_rp - s * g_rq;
+                            g[r * dim + q] = g[q * dim + r] = s * g_rp + c * g_rq;
+                        }
+                    }
+                }
+            }
+            if (converged) {
+                break;
             }
         }
 
-        jacobi_diag(G, gram_dim, jacobi_sweeps);
-        std::vector<float> eigenvalues;
-        eigenvalues.reserve(gram_dim);
-        for (int64_t i = 0; i < gram_dim; ++i) { eigenvalues.push_back(G[i * gram_dim + i]); }
+        if (dim < k) {
+            return unknown;
+        }
+        std::vector<float> eigenvalues(dim);
+        for (int64_t i = 0; i < dim; ++i) {
+            eigenvalues[i] = g[i * dim + i];
+        }
         std::sort(eigenvalues.begin(), eigenvalues.end(), std::greater<float>());
 
-        return condition_number(eigenvalues);
+        const float sigma_max = std::sqrt(std::max(0.0f, eigenvalues[0]));
+        const float sigma_min = std::sqrt(std::max(0.0f, eigenvalues[k - 1]));
+        return sigma_min <= eps_eig ? unknown : sigma_max / sigma_min;
     };
 
-    // Map [1, ∞) to [1, M]; alpha controls mapping aggressiveness towards M
-    auto squash_kappa = [](float kappa) -> float {
-        constexpr float M = 5.0f;
-        constexpr float alpha = 0.15f;
-        if (!std::isfinite(kappa)) { return M; }
+    const bool direct     = vm >= rank;
+    const bool transposed = !direct && n >= rank;
 
-        return 1.0f + (M - 1.0f) * std::tanh(alpha * std::log(kappa));
+    if (!direct && !transposed) {
+        auto g = vm <= n ? gram(a, vm, n, n, 1) : gram(a, n, vm, 1, n);
+        return condition(g, std::min(vm, n));
+    }
+
+    // a fixed seed for a shape, so that a tensor always gets the same estimate
+    std::mt19937 rng((uint64_t) (n * 0x9E3779B97F4A7C15ULL + vm * 0xBF58476D1CE4E5B9ULL));
+    std::normal_distribution<float> normal(0.0f, 1.0f);
+
+    std::vector<float> omega((size_t) (direct ? n : vm) * rank);
+    for (auto & v : omega) {
+        v = normal(rng);
+    }
+    const auto y0 = product(a, vm, n, transposed,  omega, rank);
+    const auto z  = product(a, vm, n, !transposed, y0,    rank);
+    const auto y1 = product(a, vm, n, transposed,  z,     rank);
+
+    std::vector<float> b; // Q^T * A (rank x n), or Q^T * A^T (rank x vm)
+    int64_t b_cols;
+    if (direct) {
+        b_cols = n;
+        b = product(orthonormal(y1, vm, rank), vm, rank, true, a, n);
+    } else {
+        b_cols = vm;
+        const auto q = orthonormal(y1, n, rank);
+        b.resize((size_t) rank * vm);
+        for (int64_t j = 0; j < rank; ++j) {
+            for (int64_t r = 0; r < vm; ++r) {
+                double sum = 0.0;
+                for (int64_t i = 0; i < n; ++i) {
+                    sum += (double) q[i * rank + j] * (double) a[r * n + i];
+                }
+                b[j * vm + r] = (float) sum;
+            }
+        }
+    }
+
+    auto g = gram(b, rank, b_cols, b_cols, 1);
+    return condition(g, rank);
+}
+
+struct bpw_search {
+    llama_model_loader             & ml;
+    quantize_state_impl            & qs;
+    const std::vector<weight_ptr>  & tensors;
+    const std::map<int, std::string> & mapped; // of remap_layer()
+    const side_data * values;      // imatrix
+    const side_data * activations;
+    const side_data * statistics;
+    const std::vector<std::string> * stats_schema;
+    const std::unordered_map<std::string, ggml_type> * locked; // types the user fixed, which the search keeps
+    int nthread;
+
+    const llama_model_quantize_params * params = qs.params;
+
+    bool       interrupted = false;
+    std::mutex interrupt_mutex{};
+
+    uint64_t    model_id = 0; // of the metadata, the side data and the pruned layers: what a checkpoint is valid for
+    std::string checkpoint_file{};
+
+    std::unordered_map<std::string, bpw_tensor> checkpoint{}; // by tensor name
+    std::unordered_map<std::string, float>      cnif{};       // error factor by imatrix name, 1 when absent
+
+    std::vector<bpw_tensor> free_tensors{}; // the ones the budget is spent on
+    std::vector<bpw_tensor> pinned{};       // the ones whose choice is final
+
+    struct scratch {
+        std::vector<no_init<uint8_t>> data;
+        std::vector<float>   sample, smoothed, values, activations, capped, dequantized;
+        std::vector<uint8_t> quantized;
+        std::vector<double>  row_norms, errors;
     };
 
-    // Parallelize tensor processing (courtesy of https://github.com/ddh0)
-    const int n_workers = std::max(1, std::min(nthread, (int) tensors.size()));
-    const size_t max_buf_worker = std::max<size_t>(1, (qs.params->max_buf_size ? qs.params->max_buf_size : LLAMA_QUANT_MAX_BUF_SIZE) / n_workers);
+    bool poll_interrupt() {
+        if (!params->abort_callback) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(interrupt_mutex);
+        interrupted = interrupted || params->abort_callback(params->abort_callback_data);
+        return interrupted;
+    }
 
-    auto process_tensor = [&](
-        const llama_model_loader::llama_tensor_weight * tw,
-        std::vector<no_init<uint8_t>> & thread_local_buffer,
-        std::vector<float> & f32_sample,
-        std::vector<float> & smoothed_sample,
-        std::vector<float> & val_cache,
-        std::vector<float> & act_cache,
-        std::mutex & loader_mutex,
-        std::mutex & log_mutex
-    ) -> std::optional<type_choice>
-    {
-        ggml_tensor * tensor = tw->tensor;
-        struct tensor_guard {
-            ggml_tensor * t;
-            void * orig;
-            ~tensor_guard() { t->data = orig; }
-        } guard{tensor, tensor->data};
+    bool can_quantize(const ggml_tensor * t) const {
+        const int n_dims = ggml_n_dims(t);
+        return n_dims >= 2 && n_dims <= 3 && tensor_allows_quantization(params, qs.model.arch, t);
+    }
 
-        const std::string name = ggml_get_name(tensor);
-        if (poll_interrupt()) { return std::nullopt; }
+    int n_workers() const {
+        return std::max(1, std::min(nthread, (int) tensors.size()));
+    }
 
-        const std::string remapped_name = remap_imatrix(name, mapped);
+    bool is_locked(const std::string & name) const {
+        return locked && locked->count(name);
+    }
 
-        // Check cache
-        if (auto tn = bpw_data.find(name); tn != bpw_data.end()) {
-            type_choice tc;
-            tc.w = tw;
-            tc.candidates = tn->second.candidates;
-            tc.choice = tn->second.choice;
-            tc.min_bpw = tn->second.min_bpw;
-            tc.max_bpw = tn->second.max_bpw;
-            tc.n_elements = tn->second.n_elements ? tn->second.n_elements : (size_t)ggml_nelements(tensor);
-            // remove ignored types
-            if (qs.has_ignored_types) {
-                tc.candidates.erase(std::remove_if(tc.candidates.begin(), tc.candidates.end(),
-                    [&](const type_scores & c) { return c.type >= 0 && c.type < GGML_TYPE_COUNT && qs.ignored_types[c.type]; }),
-                    tc.candidates.end());
+    void init_model_id();
+    void init_checkpoint_file();
+    void save_checkpoint(const std::vector<bpw_tensor> & all) const;
+    void load_checkpoint();
+    void init_cnif();
 
-                if (tc.candidates.empty()) {
-                    // locked tensors are exempt
-                    const bool is_locked = locked_tensors && locked_tensors->find(name) != locked_tensors->end();
-                    if (!is_locked) {
-                        throw std::runtime_error(format("%s: tensor '%s' has %zu quant type candidates left after --target-exclude\n", func, name.c_str(), tc.candidates.size()));
-                    }
+    void add_fallback_candidate(bpw_tensor & tn) const;
+    double quant_error(const ggml_tensor * t, ggml_type type, const std::vector<float> & sample, const std::vector<int64_t> & rows_sample,
+            const float * vals, const float * vals_capped, const float * acts, bool use_wce, scratch & sc) const;
+    std::optional<bpw_tensor> measure(weight_ptr tw, scratch & sc, std::mutex & loader_mutex, std::mutex & log_mutex);
+    std::vector<bpw_tensor> measure_all();
 
-                    type_scores fb;
-                    fb.type = tensor->type;
-                    fb.bytes = ggml_nbytes(tensor);
-                    fb.bpw = fb.bytes * 8.0f / tc.n_elements;
-                    tc.candidates.push_back(fb);
-                }
+    void auction(size_t budget);
+    void cap_dense_ffn_down(size_t budget);
+    void cap_expert_ffn_down(size_t budget);
+    std::unordered_map<std::string, ggml_type> mix() const;
+    std::unordered_map<std::string, ggml_type> run();
+};
 
-                tc.choice = 0;
-            }
+void bpw_search::init_model_id() {
+    std::vector<uint8_t> meta(gguf_get_meta_size(ml.metadata));
+    gguf_get_meta_data(ml.metadata, meta.data());
 
-            return tc;
+    uint64_t h = djb2_hash(meta.data(), meta.size());
+    const auto add = [&h](const void * data, size_t n) {
+        h = djb2_hash(data, n, h);
+    };
+    const auto add_size = [&](uint64_t n) {
+        add(&n, sizeof(n));
+    };
+    const auto add_string = [&](const std::string & s) {
+        add_size(s.size());
+        add(s.data(), s.size());
+    };
+    const auto add_flag = [&](uint8_t present) {
+        add(&present, sizeof(present));
+    };
+
+    for (const side_data * data : { values, activations, statistics }) {
+        add_flag(data != nullptr);
+        if (!data) {
+            continue;
+        }
+        std::map<std::string, const std::vector<float> *> sorted;
+        for (const auto & [name, v] : *data) {
+            sorted[name] = &v;
+        }
+        add_size(sorted.size());
+        for (const auto & [name, v] : sorted) {
+            add_string(name);
+            add_size(v->size());
+            add(v->data(), v->size() * sizeof(float));
+        }
+    }
+
+    add_flag(stats_schema != nullptr);
+    if (stats_schema) {
+        add_size(stats_schema->size());
+        for (const auto & name : *stats_schema) {
+            add_string(name);
+        }
+    }
+
+    for (const auto & [blk, id] : mapped) {
+        const int32_t b = blk;
+        add(&b, sizeof(b));
+        add_string(id);
+    }
+
+    model_id = h;
+}
+
+// <model name or architecture>-<model id>.bpw_state, or params->state_file when that is not empty. With a state
+// file asked for, throws unless the file can be read or, when it does not exist, created.
+void bpw_search::init_checkpoint_file() {
+    std::string name;
+    ml.get_key(LLM_KV_GENERAL_NAME, name, false);
+    name.erase(0, name.find_last_of('/') + 1);
+    std::replace(name.begin(), name.end(), ' ', '_');
+
+    char hex[17];
+    std::snprintf(hex, sizeof(hex), "%016" PRIx64, model_id);
+    checkpoint_file = (name.empty() ? ml.arch_name : name) + "-" + hex + ".bpw_state";
+
+    if (!params->state_file) {
+        return;
+    }
+    if (params->state_file[0] != '\0') {
+        checkpoint_file = params->state_file;
+    }
+
+    const char * fname = checkpoint_file.c_str();
+    const auto fail = [&](int err) {
+        throw std::runtime_error(format("%s: failed to open %s: %s\n", BPW_FUNC, fname, std::strerror(err)));
+    };
+
+    FILE * f = std::fopen(fname, "rb");
+    if (!f && errno == ENOENT) {
+        f = std::fopen(fname, "wbx");
+        if (!f) {
+            fail(errno);
+        }
+        std::fclose(f);
+        if (std::remove(fname) != 0) {
+            LLAMA_LOG_WARN("%s: failed to remove %s: %s\n", BPW_FUNC, fname, std::strerror(errno));
+        }
+        return;
+    }
+
+    const bool readable = f && (std::fgetc(f) != EOF || !std::ferror(f));
+    const int err = errno;
+    if (f) {
+        std::fclose(f);
+    }
+    if (!readable) {
+        fail(err);
+    }
+}
+
+// Layout: magic, model id, number of tensors (u64 each); for a tensor the length of its name (u32), the name, the
+// number of candidates (u64), choice (i32), min_bpw, max_bpw (f32), n_elements (u64); for a candidate type (i32),
+// bpw (f32), bytes (u64), error (f64).
+void bpw_search::save_checkpoint(const std::vector<bpw_tensor> & all) const {
+    const std::string tmp = checkpoint_file + ".tmp";
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        LLAMA_LOG_WARN("\n\t%s: failed to save progress to %s (open error)\n", BPW_FUNC, tmp.c_str());
+        return;
+    }
+
+    write_pod(out, BPW_STATE_MAGIC);
+    write_pod(out, model_id);
+    write_pod(out, (uint64_t) all.size());
+    for (const auto & tn : all) {
+        const std::string name = tn.name();
+        write_pod(out, (uint32_t) name.size());
+        out.write(name.data(), name.size());
+        write_pod(out, (uint64_t) tn.candidates.size());
+        write_pod(out, tn.choice);
+        write_pod(out, tn.min_bpw);
+        write_pod(out, tn.max_bpw);
+        write_pod(out, (uint64_t) tn.n_elements);
+        for (const auto & c : tn.candidates) {
+            write_pod(out, (int32_t) c.type);
+            write_pod(out, c.bpw);
+            write_pod(out, (uint64_t) c.bytes);
+            write_pod(out, c.error);
+        }
+    }
+
+    const bool failed = out.fail();
+    out.close();
+    if (failed || out.fail()) {
+        std::remove(tmp.c_str());
+        LLAMA_LOG_WARN("\n\t%s: failed to save progress to %s (write error)\n", BPW_FUNC, tmp.c_str());
+        return;
+    }
+
+    std::remove(checkpoint_file.c_str());
+    if (std::rename(tmp.c_str(), checkpoint_file.c_str()) != 0) {
+        LLAMA_LOG_WARN("\n\t%s: failed to save progress to %s (rename error), kept in %s\n", BPW_FUNC, checkpoint_file.c_str(), tmp.c_str());
+        return;
+    }
+
+    LLAMA_LOG_INFO("\t%s: saved target progress for %zu tensors to %s\n", BPW_FUNC, all.size(), checkpoint_file.c_str());
+}
+
+void bpw_search::load_checkpoint() {
+    std::ifstream in(checkpoint_file, std::ios::binary);
+    if (!in) {
+        return;
+    }
+    const auto ignore = [](const char * why) {
+        LLAMA_LOG_WARN("%s: %s\n", BPW_FUNC, why);
+    };
+
+    uint64_t magic = 0, id = 0, n = 0;
+    read_pod(in, magic);
+    read_pod(in, id);
+    if (id != model_id) {
+        return ignore("state file does not match this model, imatrix or pruned layers, ignoring");
+    }
+    if (magic != BPW_STATE_MAGIC) {
+        return ignore("invalid state file, ignoring");
+    }
+
+    std::unordered_map<std::string, bpw_tensor> loaded;
+    read_pod(in, n);
+    for (uint64_t i = 0; i < n && in.good(); ++i) {
+        uint32_t len = 0;
+        read_pod(in, len);
+        if (len >= GGML_MAX_NAME) {
+            return ignore("state file name length exceeds limits, ignoring");
+        }
+        std::string name(len, '\0');
+        in.read(name.data(), len);
+
+        uint64_t n_candidates = 0, n_elements = 0;
+        read_pod(in, n_candidates);
+        if (!in.good()) {
+            break;
+        }
+        if (n_candidates == 0 || n_candidates > std::size(bpw_types)) {
+            return ignore("candidate count out of range, ignoring state file");
         }
 
-        {
-            std::lock_guard<std::mutex> lock(log_mutex);
-            LLAMA_LOG_INFO("\t%s: - processing tensor %45s \t(%12" PRId64 " elements)\n", func, name.c_str(), ggml_nelements(tensor));
+        bpw_tensor tn;
+        read_pod(in, tn.choice);
+        read_pod(in, tn.min_bpw);
+        read_pod(in, tn.max_bpw);
+        read_pod(in, n_elements);
+        tn.n_elements = n_elements;
+
+        tn.candidates.resize(n_candidates);
+        for (auto & c : tn.candidates) {
+            int32_t  type  = 0;
+            uint64_t bytes = 0;
+            read_pod(in, type);
+            if (!in.good()) {
+                break;
+            }
+            if (std::find(std::begin(bpw_types), std::end(bpw_types), type) == std::end(bpw_types)) {
+                return ignore("candidate type is not in the selection pool, ignoring state file");
+            }
+            c.type = (ggml_type) type;
+            read_pod(in, c.bpw);
+            read_pod(in, bytes);
+            read_pod(in, c.error);
+            c.bytes = bytes;
         }
 
-        const size_t tensor_nbytes = ggml_nbytes(tensor);
-        const size_t row_nbytes = ggml_row_size(tensor->type, tensor->ne[0]);
-        const bool stream_rows = !ml.use_mmap && tensor_nbytes > max_buf_worker;
+        loaded.emplace(std::move(name), std::move(tn));
+    }
 
-        if (!stream_rows) {
-            if (!ml.use_mmap && thread_local_buffer.size() < tensor_nbytes) { thread_local_buffer.resize(tensor_nbytes); }
-            std::lock_guard<std::mutex> lock(loader_mutex);
-            tensor->data = const_cast<void *>(ml.load_data_range(*tw, 0, tensor_nbytes, thread_local_buffer.data()));
-        } else if (thread_local_buffer.size() < row_nbytes) {
-            thread_local_buffer.resize(row_nbytes);
+    if (!in.good()) {
+        return ignore("state file truncated or read error, ignoring");
+    }
+
+    LLAMA_LOG_INFO("\t%s: using %s (data for %zu tensors loaded)\n", BPW_FUNC, checkpoint_file.c_str(), loaded.size());
+    checkpoint = std::move(loaded);
+}
+
+// The Centered-Normalized Importance Factor of the tensors that have statistics: exp(beta * x), where x in [-1, 1]
+// says how far the score of a tensor (concentrated, dense and fragile activations score high) lies from the median
+// of its pool. Needs the statistics sum_sq, h_norm, l2_dist, cossim and pearson in the schema.
+void bpw_search::init_cnif() {
+    if (!statistics || statistics->empty()) {
+        return;
+    }
+
+    enum { ENERGY, H_NORM, L2_DIST, COSSIM, PCC, N_STATS };
+    const char * const stat_names[N_STATS] = { "sum_sq", "h_norm", "l2_dist", "cossim", "pearson" };
+    static const std::vector<std::string> no_schema;
+    const auto & schema = stats_schema ? *stats_schema : no_schema;
+    size_t stat_pos[N_STATS];
+    size_t min_stats = 0;
+    for (int i = 0; i < N_STATS; ++i) {
+        const auto it = std::find(schema.begin(), schema.end(), stat_names[i]);
+        if (it == schema.end()) {
+            LLAMA_LOG_WARN("%s: statistics have no %s metric, skipping CNIF; model quality may be compromised\n", BPW_FUNC, stat_names[i]);
+            return;
         }
+        stat_pos[i] = it - schema.begin();
+        min_stats   = std::max(min_stats, stat_pos[i] + 1);
+    }
 
-        auto load_row = [&](const int64_t slice, const int64_t row) -> const uint8_t * {
-            const size_t offs = ((size_t) slice*tensor->ne[1] + row) * row_nbytes;
-            if (!stream_rows) { return (const uint8_t *) tensor->data + offs; }
-            std::lock_guard<std::mutex> lock(loader_mutex);
-            return (const uint8_t *) ml.load_data_range(*tw, offs, row_nbytes, thread_local_buffer.data());
-        };
+    using scores_t = std::vector<std::pair<float, std::string>>; // sorted by score, then name
 
-        // Sampling
-        const int64_t n_per_row = tensor->ne[0];
-        const int64_t nrows_total = tensor->ne[1];
-        const int64_t ne2 = tensor->ne[2] > 0 ? tensor->ne[2] : 1;
+    const auto by_rank = [&](const scores_t & scores, float beta) {
+        if (scores.size() == 1) {
+            cnif[scores[0].second] = 1.0f;
+            return;
+        }
+        for (size_t i = 0, j; i < scores.size(); i = j) {
+            for (j = i + 1; j < scores.size() && std::abs(scores[j].first - scores[i].first) <= 1e-6f; ++j) {}
 
-        // Compute rows based on tensor shape and slice count
-        auto sample_count = [&](const int64_t n, const int64_t rows, const int64_t n2, const bool has_acts) {
-            constexpr double k_scale = 1.0;
-            const double tensor_budget = (has_acts ? 1.0 : 0.5) * k_scale * 1024.0 * 1024.0;
-            const double scale = std::clamp(std::sqrt(std::max(1.0, (double)rows) / 4096.0), 0.5, 2.0); // more rows for large tensors
-            const double slice_budget = tensor_budget * scale / std::max<int64_t>(1, n2);
-            const int64_t min_r = (has_acts ? 512 : 256) * (int64_t)k_scale;
-            const int64_t max_r = 4096 * (int64_t)k_scale;
-            int64_t tr = std::llround(slice_budget / std::max<int64_t>(1, n));
-            tr = std::max<int64_t>(min_r, std::min<int64_t>(tr, std::min<int64_t>(rows, max_r)));
-            if (rows <= min_r * 2) { tr = rows; }
-            return tr;
-        };
-
-        const int64_t rows_to_sample = sample_count(n_per_row, nrows_total, ne2, activations_data != nullptr);
-        f32_sample.clear();
-        f32_sample.reserve((size_t)ne2 * (size_t)std::min(nrows_total, rows_to_sample) * (size_t)n_per_row);
-        std::vector<int64_t> rows_sample(ne2, 0);
-
-        // Populate f32_sample
-        {
-            const ggml_type src_type = tensor->type;
-            const ggml_type_traits * traits = ggml_get_type_traits(src_type);
-
-            for (int64_t slice = 0; slice < ne2; ++slice) {
-                std::mt19937 rng(djb2_hash((const uint8_t*)name.data(), name.size()) ^ HASH_MAGIC ^ slice);
-                const int64_t limit = std::max<int64_t>(1, std::min<int64_t>(nrows_total, rows_to_sample));
-                const double stride = (double)nrows_total / limit;
-                int64_t offset = stride > 1.0 ? std::uniform_int_distribution<int64_t>(0, (int64_t)stride - 1)(rng) : 0;
-
-                int64_t count = 0;
-                for (int64_t i = 0; i < limit; ++i) {
-                    int64_t r = offset + std::llround(i * stride);
-                    if (r >= nrows_total) { break; }
-
-                    const uint8_t * src = load_row(slice, r);
-                    size_t cur_sz = f32_sample.size();
-                    f32_sample.resize(cur_sz + n_per_row);
-                    float * dst = f32_sample.data() + cur_sz;
-
-                    if (src_type == GGML_TYPE_F32) { std::memcpy(dst, src, n_per_row * sizeof(float)); }
-                    else if (src_type == GGML_TYPE_F16) { ggml_fp16_to_fp32_row((const ggml_fp16_t*)src, dst, (int)n_per_row); }
-                    else if (src_type == GGML_TYPE_BF16) { ggml_bf16_to_fp32_row((const ggml_bf16_t*)src, dst, (int)n_per_row); }
-                    else if (traits && traits->to_float) { traits->to_float(src, dst, (int)n_per_row); }
-                    else { throw std::runtime_error(format("unsupported source type %s for sampling", ggml_type_name(src_type))); }
-
-                    ++count;
-                }
-
-                rows_sample[slice] = count;
+            const float p     = 0.5f * (float) (i + j - 1) / (float) (scores.size() - 1);
+            const float scale = std::exp(beta * (2.0f * p - 1.0f));
+            for (size_t l = i; l < j; ++l) {
+                cnif[scores[l].second] = scale;
             }
         }
+    };
 
-        smoothed_sample.clear();
-        bool is_outlier_heavy = remapped_name.find("ffn_down") != std::string::npos;
-        if (is_outlier_heavy) { outlier_smoothing(f32_sample, smoothed_sample, rows_to_sample * ne2, n_per_row); }
+    const auto median = [](const std::vector<float> & sorted) {
+        const size_t mid = sorted.size() / 2;
+        return sorted.size() % 2 ? sorted[mid] : 0.5f * (sorted[mid - 1] + sorted[mid]);
+    };
 
-        // Prepare side data
-        auto get_side_data = [&](const auto * m) {
-            if (!m) { return std::pair<const float *, size_t>{nullptr, 0}; }
-            auto it = m->find(remapped_name);
-            return it != m->end() ? std::pair{it->second.data(), it->second.size()} : std::pair<const float*, size_t>{nullptr, 0};
-        };
+    const auto assign = [&](scores_t & scores, float beta) {
+        std::sort(scores.begin(), scores.end());
 
-        auto [val_ptr, val_sz] = get_side_data(values_data);
-        auto [act_ptr, act_sz] = get_side_data(activations_data);
-
-        // Cache WCE stats per tensor
-        const float * val_vec_ptr = nullptr;
-        const float * act_vec_ptr = nullptr;
-
-        auto prepare_broadcast = [&](const float* src, size_t sz, std::vector<float>& storage, const float*& out_ptr) {
-            if (!src) {
-                out_ptr = nullptr;
-                return;
+        float med = 0.0f, mad = 0.0f;
+        if (scores.size() >= 8) {
+            std::vector<float> v;
+            for (const auto & s : scores) {
+                v.push_back(s.first);
             }
-            size_t req = (size_t)ne2 * n_per_row;
-            if (sz == req) { out_ptr = src; }
-            else if (sz == (size_t)n_per_row) {
-                storage.resize(req);
-                for (int s = 0; s < ne2; ++s) { std::memcpy(storage.data() + s * n_per_row, src, n_per_row * sizeof(float)); }
-                out_ptr = storage.data();
-            } else {
-                std::lock_guard<std::mutex> lock(log_mutex);
-                out_ptr = nullptr;
-                LLAMA_LOG_WARN("%s: side data mismatch for %s\n", func, name.c_str());
+            med = median(v);
+            for (auto & x : v) {
+                x = std::abs(x - med);
             }
-        };
-
-        prepare_broadcast(val_ptr, val_sz, val_cache, val_vec_ptr);
-        prepare_broadcast(act_ptr, act_sz, act_cache, act_vec_ptr);
-
-        // Cap (winsorize) each row-slice at exp(med + 4 * 1.4826 * mad) of ln(val) to reduce noise and prevent skewness
-        // Activation-side equivalent of the ±4 sigma weight clip in outlier_smoothing
-        std::vector<float> val_metric;
-        const float * ptr_val_metric = nullptr;
-        if (val_vec_ptr) {
-            val_metric.assign(val_vec_ptr, val_vec_ptr + (size_t)ne2 * n_per_row);
-            std::vector<float> scratch;
-            for (int64_t s = 0; s < ne2; ++s) {
-                const float * vrow = val_vec_ptr + s * n_per_row;
-                scratch.clear();
-                for (int64_t j = 0; j < n_per_row; ++j) {
-                    const float v = vrow[j];
-                    if (v > 0.0f) { scratch.push_back(std::log(v)); }
-                }
-
-                if (scratch.size() < 8 || scratch.size() < (size_t)n_per_row / 2) { continue; } // too few positive entries; leave untouched
-                auto mid = scratch.begin() + scratch.size() / 2;
-                std::nth_element(scratch.begin(), mid, scratch.end());
-                const float med = * mid;
-                for (auto & d : scratch) { d = std::fabs(d - med); }
-                std::nth_element(scratch.begin(), mid, scratch.end());
-                const float mad = * mid;
-                if (mad <= 1e-6f * std::max(1.0f, std::fabs(med))) { continue; } // abnormal row stats: leave untouched
-                const float cap = std::exp(med + 4.0f * 1.4826f * mad);
-                float * dst = val_metric.data() + s * n_per_row;
-                float row_max = -INFINITY;
-                for (int64_t j = 0; j < n_per_row; ++j) {
-                    row_max = std::max(row_max, dst[j]);
-                    dst[j] = std::min(dst[j], cap);
-                }
-            }
-
-            ptr_val_metric = val_metric.data();
+            std::sort(v.begin(), v.end());
+            mad = median(v);
+        }
+        if (mad <= 1e-6f) {
+            by_rank(scores, beta);
+            return;
         }
 
-        const bool use_wce = val_vec_ptr && act_vec_ptr && is_angle_sensitive(remapped_name);
+        const float inv_scale = 1.0f / (1.4826f * mad + 1e-6f); // 1.4826 * MAD estimates sigma of a normal distribution
+        for (const auto & [score, name] : scores) {
+            const float z = std::clamp((score - med) * inv_scale, -4.0f, 4.0f);
+            cnif[name] = std::exp(beta * std::tanh(0.8f * z));
+        }
+    };
 
-        // Precompute WCE reference stats
-        wce_cache ref_wce;
-        mse_cache ref_mse;
-        size_t total_rows_sampled = 0;
-        for (int64_t r : rows_sample) { total_rows_sampled += r; }
+    const auto corr_error = [](float x) {
+        return std::isfinite(x) ? 1.0f - std::abs(std::clamp(x, -1.0f, 1.0f)) : 0.0f;
+    };
+    const auto non_negative = [](float x) {
+        return std::isfinite(x) ? std::max(0.0f, x) : 0.0f;
+    };
+    const auto has_side_data = [](const side_data * data, const std::string & name, const ggml_tensor * t) {
+        const std::vector<float> * v = find_side_data(data, name);
+        return v && (v->size() == (size_t) t->ne[0] || v->size() == (size_t) t->ne[0] * (size_t) std::max<int64_t>(1, t->ne[2]));
+    };
 
-        if (use_wce) {
-            ref_wce.row_sq_norm.reserve(total_rows_sampled);
-            size_t off = 0;
-            for (int64_t s = 0; s < ne2; ++s) {
-                const int64_t rs = rows_sample[s];
-                if (rs == 0) { continue; }
-                const float * v = ptr_val_metric + s * n_per_row;
-                for (int64_t r = 0; r < rs; ++r) {
-                    const float * wx = f32_sample.data() + off;
-                    double norm_x = 0.0;
-                    for (int64_t j = 0; j < n_per_row; ++j) {
-                        const double w = v ? std::max(0.0f, v[j]) : 1.0;
-                        norm_x += (double)wx[j] * wx[j] * w;
-                    }
-                    ref_wce.row_sq_norm.push_back(norm_x);
-                    off += n_per_row;
-                }
-            }
+    scores_t mse_scores, wce_scores;
+    for (const auto * tw : tensors) {
+        const ggml_tensor * t = tw->tensor;
+        // the embeddings and the output have no layer before them to compare with: they stay out, at factor 1
+        if (!can_quantize(t) || tensor_name_match_token_embd(t->name) || tensor_name_match_output_weight(t->name)) {
+            continue;
+        }
+        const std::string name = remap_imatrix(t->name, mapped);
+        const auto it = statistics->find(name);
+        if (it == statistics->end() || it->second.size() < min_stats) {
+            continue;
+        }
+        const auto & ts = it->second;
+
+        const float h_norm        = std::isfinite(ts[stat_pos[H_NORM]]) ? std::clamp(ts[stat_pos[H_NORM]], 0.0f, 100.0f) : 100.0f;
+        const float concentration = 1.0f - h_norm / 100.0f;
+        const float rel_l2        = non_negative(ts[stat_pos[L2_DIST]]) / (std::sqrt(non_negative(ts[stat_pos[ENERGY]])) + BPW_EPS);
+        const float density       = rel_l2 / (1.0f + rel_l2);
+        const float fragility     = 0.5f * (corr_error(ts[stat_pos[COSSIM]]) + corr_error(ts[stat_pos[PCC]]));
+
+        if (has_side_data(values, name, t) && has_side_data(activations, name, t) && is_angle_sensitive(name)) {
+            wce_scores.emplace_back(0.75f * concentration + 0.15f * density + 0.10f * fragility, name);
         } else {
-            // Precompute MSE reference stats
-            ref_mse.row_sq_norm.reserve(total_rows_sampled);
-            const bool has_acts = act_vec_ptr != nullptr;
-            const bool has_vals = val_vec_ptr != nullptr;
+            mse_scores.emplace_back(0.40f * concentration + 0.35f * density + 0.25f * fragility, name);
+        }
+    }
 
-            size_t off = 0;
-            for (int64_t s = 0; s < ne2; ++s) {
-                const int64_t rs = rows_sample[s];
-                const float * val = has_vals ? ptr_val_metric + s * n_per_row : nullptr;
-                const float * act = has_acts ? act_vec_ptr + s * n_per_row : nullptr;
-                for (int64_t r = 0; r < rs; ++r) {
-                    const float * x = f32_sample.data() + off;
-                    double sum = 0.0;
-                    double bias_sum = 0.0;
-                    if (val && act) {
-                        for (int64_t j = 0; j < n_per_row; ++j) {
-                            const double act_j = act[j];
-                            const double variance = std::max(0.0, (double)val[j] - act_j * act_j);
-                            sum += variance * x[j] * x[j];
-                            bias_sum += act_j * x[j];
-                        }
-                        sum += bias_sum * bias_sum;
-                    } else if (val) {
-                        for (int64_t j = 0; j < n_per_row; ++j) {
-                            sum += std::max(0.0f, val[j]) * x[j] * x[j];
-                        }
-                    } else {
-                        for (int64_t j = 0; j < n_per_row; ++j) { sum += x[j] * x[j]; }
+    if (!mse_scores.empty()) {
+        assign(mse_scores, 0.40f);
+    }
+    if (!wce_scores.empty()) {
+        assign(wce_scores, 0.25f);
+    }
+}
+
+// the tensor keeps its type when no candidate is left, which only a locked tensor may with types excluded
+void bpw_search::add_fallback_candidate(bpw_tensor & tn) const {
+    const ggml_tensor * t = tn.w->tensor;
+    if (qs.has_ignored_types && !is_locked(t->name)) {
+        throw std::runtime_error(format("%s: tensor '%s' has %zu quant type candidates left after --target-exclude\n", BPW_FUNC, t->name, tn.candidates.size()));
+    }
+    bpw_candidate c;
+    c.type  = t->type;
+    c.bytes = ggml_nbytes(t);
+    c.bpw   = c.bytes * 8.0f / tn.n_elements;
+    tn.candidates.push_back(c);
+}
+
+// The error of the sampled rows after a round trip through type, summed over the slices and scaled from the rows
+// sampled of a slice to its rows: 1 - cosine weighted by vals_capped (use_wce), or else the squared error weighted
+// by vals_capped and, with acts, the squared bias, relative to sc.row_norms and averaged without outliers.
+// vals weights the quantization itself.
+double bpw_search::quant_error(const ggml_tensor * t, ggml_type type, const std::vector<float> & sample, const std::vector<int64_t> & rows_sample,
+        const float * vals, const float * vals_capped, const float * acts, bool use_wce, scratch & sc) const {
+    const int64_t n = t->ne[0];
+    if (n <= 0 || sample.size() < (size_t) n) {
+        return 0.0;
+    }
+
+    const auto to_float = ggml_get_type_traits(type)->to_float;
+    if (!to_float) {
+        return BPW_INF;
+    }
+
+    sc.quantized.resize(std::max(sc.quantized.size(), ggml_row_size(type, n) + 256));
+    sc.dequantized.resize(std::max(sc.dequantized.size(), (size_t) n));
+    float * y = sc.dequantized.data();
+
+    const bool biased = vals && acts;
+    const float * x = sample.data();
+    const double * norm = sc.row_norms.data();
+    double total = 0.0;
+
+    for (size_t s = 0; s < rows_sample.size(); ++s) {
+        const int64_t rs = rows_sample[s];
+        if (rs == 0) {
+            continue;
+        }
+        const float * v  = vals ? vals + s * n : nullptr;
+        const float * vw = vals ? vals_capped + s * n : nullptr;
+        const float * a  = acts ? acts + s * n : nullptr;
+
+        sc.errors.clear();
+        double slice_sum = 0.0;
+
+        for (int64_t r = 0; r < rs; ++r, x += n, ++norm) {
+            ggml_quantize_chunk(type, x, sc.quantized.data(), 0, 1, n, v);
+            to_float(sc.quantized.data(), y, n);
+
+            if (use_wce) {
+                double dot = 0.0, ny = 0.0;
+                for (int64_t j = 0; j < n; ++j) {
+                    const double w  = std::max(0.0f, vw[j]);
+                    const double yj = y[j];
+                    const double yw = yj * w;
+                    dot += (double) x[j] * yw;
+                    ny  += yj * yw;
+                }
+
+                const double nx   = *norm;
+                const double prod = nx * ny;
+                double cos_sim;
+                if (prod <= BPW_EPS) {
+                    cos_sim = nx <= BPW_EPS && ny <= BPW_EPS ? 1.0 : 0.0;
+                } else {
+                    cos_sim = std::clamp(dot / std::sqrt(prod), -1.0, 1.0);
+                }
+                slice_sum += 1.0 - cos_sim;
+            } else {
+                double err = 0.0, bias = 0.0;
+                for (int64_t j = 0; j < n; ++j) {
+                    const double e = (double) y[j] - (double) x[j];
+                    const double w = vw ? std::max(0.0f, vw[j]) : 1.0;
+                    err += w * e * e;
+                    if (biased) {
+                        bias += (double) a[j] * e;
                     }
-
-                    ref_mse.row_sq_norm.push_back(sum);
-                    off += (size_t)n_per_row;
                 }
+                err += bias * bias;
+
+                const double rel = *norm > BPW_EPS ? err / *norm : 0.0;
+                sc.errors.push_back(std::isfinite(rel) ? rel : BPW_INF);
             }
         }
 
-        float kappa_raw = std::numeric_limits<float>::quiet_NaN();
-        float kappa_factor = 1.0f;
-        if (statistics_data && !statistics_data->empty()) {
-            kappa_raw = randomized_svd_condition_number(f32_sample, n_per_row, (int64_t)total_rows_sampled);
-            kappa_factor = squash_kappa(kappa_raw);
-        }
+        const double slice_mean = use_wce ? slice_sum / (double) rs : trimmed_mean(sc.errors);
+        total += slice_mean * (double) t->ne[1];
+    }
 
-        // Build candidates
-        std::vector<ggml_type> valid_types;
-        valid_types.reserve(std::size(quant_types));
-        size_t max_row_sz = 0;
-        const bool valid_matrix = val_vec_ptr != nullptr;
+    return total;
+}
 
-        for (auto t : quant_types) {
-            if (is_iq(t) && !valid_matrix) { continue; }
-            if (qs.ignored_types[t]) { continue; }
-            ggml_type compat = make_compatible(tensor, t);
-            if (qs.ignored_types[compat]) { continue; }
-            if (!is_compatible(tensor, compat)) { continue; }
-            valid_types.push_back(compat);
-            max_row_sz = std::max(max_row_sz, ggml_row_size(compat, n_per_row));
-        }
+std::optional<bpw_tensor> bpw_search::measure(weight_ptr tw, scratch & sc, std::mutex & loader_mutex, std::mutex & log_mutex) {
+    ggml_tensor * tensor = tw->tensor;
+    const std::string name = ggml_get_name(tensor);
+    if (poll_interrupt()) {
+        return std::nullopt;
+    }
 
-        std::sort(valid_types.begin(), valid_types.end());
-        valid_types.erase(std::unique(valid_types.begin(), valid_types.end()), valid_types.end());
+    bpw_tensor tn;
+    tn.w = tw;
 
-        // Evaluate candidates
-        std::vector<type_scores> evaluations;
-        evaluations.reserve(valid_types.size());
-        std::vector<uint8_t> q_buf;
-        std::vector<float> dq_buf;
-        if (total_rows_sampled > 0 && max_row_sz > 0) {
-            q_buf.reserve(max_row_sz + 256); // safety padding
-            dq_buf.reserve(n_per_row);
-        }
-
-        float cnif_score = 1.0f;
-        if (auto it = cnif_scores.find(remapped_name); it != cnif_scores.end()) { cnif_score = it->second; }
-        const float scaling_factor = cnif_score * kappa_factor;
-        const bool ip_sensitive = is_inner_product_sensitive(remapped_name);
-
-        std::vector<double> raw_errors;
-        raw_errors.reserve(valid_types.size());
-
-        for (ggml_type vt : valid_types) {
-            if (poll_interrupt()) { return std::nullopt; }
-            const wce_cache * ptr_ref_wce = use_wce && !ref_wce.row_sq_norm.empty() ? & ref_wce : nullptr;
-            const mse_cache * ptr_ref_mse = !use_wce && !ref_mse.row_sq_norm.empty() ? & ref_mse : nullptr;
-            const float bpw = (float)ggml_type_size(vt) * 8.0f / (float)ggml_blck_size(vt);
-            const std::vector<float>& eval_sample = is_outlier_heavy && bpw < 3.0f ? smoothed_sample : f32_sample;
-
-            quant_error qe = compute_quant_error(
-                tensor,
-                vt,
-                eval_sample,
-                rows_sample,
-                val_vec_ptr,
-                act_vec_ptr,
-                q_buf,
-                dq_buf,
-                ptr_ref_wce,
-                ptr_ref_mse,
-                ptr_val_metric
-            );
-
-            double error = qe.error;
-            if (ip_sensitive) { error *= 1.0f + 0.5f * std::pow(2.0f, 3.0f - bpw); } // error adjustment for inner-product sensitive tensors at low bpw
-
-            type_scores candidate;
-            candidate.type = vt;
-            candidate.bpw = (float)tensor_bpw(tensor, vt);
-            candidate.bytes = tensor_bytes(tensor, vt);
-            candidate.error = error * scaling_factor;
-            candidate.mse = qe.mse;
-            candidate.wce = qe.wce;
-            evaluations.push_back(candidate);
-            raw_errors.push_back(qe.error);
-        }
-
-        type_choice ch;
-        ch.w = tw;
-        ch.n_elements = ggml_nelements(tensor);
-
-        for (const auto & ev : evaluations) {
-            if (ev.bytes == 0) { continue; }
-            ch.candidates.push_back(ev);
-        }
-
-        if (ch.candidates.empty()) {
-            const bool is_locked = locked_tensors && locked_tensors->find(name) != locked_tensors->end();
-            if (qs.has_ignored_types && !is_locked) {
-                throw std::runtime_error(format("%s: tensor '%s' has %zu quant type candidates left after --target-exclude\n", func, name.c_str(), ch.candidates.size()));
+    if (const auto it = checkpoint.find(name); it != checkpoint.end()) {
+        const bpw_tensor & saved = it->second;
+        tn.candidates = saved.candidates;
+        tn.choice     = saved.choice;
+        tn.min_bpw    = saved.min_bpw;
+        tn.max_bpw    = saved.max_bpw;
+        tn.n_elements = saved.n_elements ? saved.n_elements : (size_t) ggml_nelements(tensor);
+        if (qs.has_ignored_types) {
+            auto & cs = tn.candidates;
+            cs.erase(std::remove_if(cs.begin(), cs.end(), [&](const bpw_candidate & c) {
+                return c.type >= 0 && c.type < GGML_TYPE_COUNT && qs.ignored_types[c.type];
+            }), cs.end());
+            if (cs.empty()) {
+                add_fallback_candidate(tn);
             }
-
-            type_scores fb;
-            fb.type = tensor->type;
-            fb.bytes = ggml_nbytes(tensor);
-            fb.bpw = fb.bytes * 8.0f / ch.n_elements;
-            ch.candidates.push_back(fb);
+            tn.choice = 0;
         }
+        return tn;
+    }
 
-        auto simplify_pareto = [&](std::vector<type_scores> & candidates) {
-            std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
-                return a.bytes < b.bytes || (a.bytes == b.bytes && (a.error < b.error || (a.error == b.error && a.type < b.type)));
-            });
-            candidates.erase(std::unique(candidates.begin(), candidates.end(),
-                [](const auto & a, const auto &b) { return a.bytes == b.bytes; }), candidates.end());
-
-            std::vector<type_scores> hull;
-            double min_err = LQ_INFINITE;
-            for(const auto & c : candidates) {
-                if (c.error < min_err) {
-                    min_err = c.error;
-                    hull.push_back(c);
-                }
-            }
-            candidates = std::move(hull);
-
-            if (candidates.size() < 3) { return; }
-            std::vector<type_scores> convex;
-            auto cross = [](const auto& a, const auto& b, const auto& c) {
-                return ((double)b.bytes - (double)a.bytes) * (c.error - a.error) - ((double)c.bytes - (double)a.bytes) * (b.error - a.error);
-            };
-
-            for (const auto & c : candidates) {
-                while (convex.size() >= 2 && cross(convex[convex.size()-2], convex.back(), c) <= EPSILON) { convex.pop_back(); }
-                convex.push_back(c);
-            }
-
-            candidates = std::move(convex);
-        };
-
-        simplify_pareto(ch.candidates);
-        ch.choice = 0;
-        ch.min_bpw = ch.candidates.front().bpw;
-        ch.max_bpw = ch.candidates.back().bpw;
-        return ch;
-    };
-
-    std::vector<type_choice> all_tensors; // this vector will be populated by the parallel workers
     {
-        std::atomic<size_t> idx{0};
-        std::mutex m_load;
-        std::mutex m_log;
-        std::mutex m_res;
-        std::exception_ptr w_exception;
-        std::atomic<bool> w_failed{false};
-        std::vector<std::thread> threads;
-        threads.reserve(n_workers);
-
-        for (int i = 0; i < n_workers; ++i) {
-            threads.emplace_back([&](){
-                try {
-                    std::vector<no_init<uint8_t>> buf;
-                    std::vector<float> f32_sample;
-                    std::vector<float> smoothed_sample;
-                    std::vector<float> val_cache;
-                    std::vector<float> act_cache;
-                    while(true) {
-                        if (w_failed.load(std::memory_order_relaxed) || poll_interrupt()) { break; }
-                        const size_t cur = idx.fetch_add(1);
-                        if (cur >= tensors.size()) { break; }
-                        if (!can_quantize(tensors[cur]->tensor)) { continue; }
-
-                        auto res = process_tensor(tensors[cur], buf, f32_sample, smoothed_sample, val_cache, act_cache, m_load, m_log);
-                        if (res) {
-                            std::lock_guard<std::mutex> lock(m_res);
-                            all_tensors.push_back(std::move(*res));
-                        } else {
-                            break;
-                        }
-                    }
-                } catch (...) {
-                    std::lock_guard<std::mutex> lock(m_res);
-                    if (!w_failed.exchange(true)) {
-                        w_exception = std::current_exception();
-                    }
-                }
-            });
-        }
-
-        for(auto& t : threads) { t.join(); }
-
-        if (w_exception) {
-            std::rethrow_exception(w_exception);
-        }
+        std::lock_guard<std::mutex> lock(log_mutex);
+        LLAMA_LOG_INFO("\t%s: - processing tensor %45s \t(%12" PRId64 " elements)\n", BPW_FUNC, name.c_str(), ggml_nelements(tensor));
     }
 
-    if (interrupted) {
-        std::unordered_set<std::string> reached;
-        for (const auto & tc : all_tensors) { reached.insert(ggml_get_name(tc.w->tensor)); }
-        for (const auto * tw : tensors) {
-            const std::string name = ggml_get_name(tw->tensor);
-            const auto it = bpw_data.find(name);
-            if (it == bpw_data.end() || reached.count(name)) { continue; }
-            type_choice tc = it->second;
-            tc.w = tw;
-            all_tensors.push_back(std::move(tc));
-        }
+    const std::string imatrix_name = remap_imatrix(name, mapped);
+
+    const int64_t n_per_row = tensor->ne[0];
+    const int64_t nrows     = tensor->ne[1];
+    const int64_t ne2       = std::max<int64_t>(1, tensor->ne[2]);
+
+    const size_t tensor_nbytes = ggml_nbytes(tensor);
+    const size_t row_nbytes    = ggml_row_size(tensor->type, n_per_row);
+    const size_t max_buf       = std::max<size_t>(1, (params->max_buf_size ? params->max_buf_size : LLAMA_QUANT_MAX_BUF_SIZE) / n_workers());
+    const bool   stream_rows   = !ml.use_mmap && tensor_nbytes > max_buf;
+
+    if (!ml.use_mmap && sc.data.size() < (stream_rows ? row_nbytes : tensor_nbytes)) {
+        sc.data.resize(stream_rows ? row_nbytes : tensor_nbytes);
+    }
+    const uint8_t * whole = nullptr;
+    if (!stream_rows) {
+        std::lock_guard<std::mutex> lock(loader_mutex);
+        whole = (const uint8_t *) ml.load_data_range(*tw, 0, tensor_nbytes, sc.data.data());
     }
 
-    throw_if_aborted(all_tensors);
-    if (qs.params->state_file) {
-        if (qs.has_ignored_types) { LLAMA_LOG_WARN("\t%s: state checkpoint cannot be saved while --target-exclude is active\n", func); }
-        else { save_state(all_tensors); }
+    // rows to sample of a slice: a budget of values that grows with the rows, more of it when there are activations
+    const bool    with_acts = activations != nullptr;
+    const int64_t min_rows  = with_acts ? 512 : 256;
+    int64_t rows_to_sample  = nrows;
+    if (nrows > min_rows * 2) {
+        const double budget = (with_acts ? 1.0 : 0.5) * 1024.0 * 1024.0 * std::clamp(std::sqrt(std::max(1.0, (double) nrows) / 4096.0), 0.5, 2.0);
+        const int64_t wanted = std::llround(budget / ne2 / std::max<int64_t>(1, n_per_row));
+        rows_to_sample = std::max(min_rows, std::min(wanted, std::min<int64_t>(nrows, 4096)));
     }
 
-    if (all_tensors.empty()) { return {}; }
+    // evenly spaced rows of every slice, from a start that depends on the name
+    std::vector<int64_t> rows_sample(ne2, 0);
+    sc.sample.clear();
+    sc.sample.reserve((size_t) ne2 * rows_to_sample * n_per_row);
+    {
+        const ggml_type src_type = tensor->type;
+        const auto to_float = ggml_get_type_traits(src_type)->to_float;
+        const int64_t limit  = std::max<int64_t>(1, std::min(nrows, rows_to_sample));
+        const double  stride = (double) nrows / limit;
 
-    // Compute total elements across all tensors and bytes for non-quantizable tensors
-    size_t n_elements = 0;
-    size_t nq_bytes = 0;
-    for (const auto * it : tensors) {
-        const ggml_tensor * tensor = it->tensor;
-        n_elements += (size_t)ggml_nelements(tensor);
-        if (!can_quantize(tensor)) { nq_bytes += ggml_nbytes(tensor); }
-    }
+        for (int64_t slice = 0; slice < ne2; ++slice) {
+            std::mt19937 rng(djb2_hash(name.data(), name.size()) ^ BPW_HASH_MAGIC ^ slice);
+            const int64_t offset = stride > 1.0 ? std::uniform_int_distribution<int64_t>(0, (int64_t) stride - 1)(rng) : 0;
 
-    // Exclude user defined tensors (--tensor-type) from the Lagrangian optimization (courtesy of https://github.com/AesSedai)
-    std::vector<type_choice> pinned_tensors;
-    if (locked_tensors && !locked_tensors->empty()) {
-        std::vector<type_choice> variable_tensors;
-        variable_tensors.reserve(all_tensors.size());
-        for (auto & tn : all_tensors) {
-            const std::string name = ggml_get_name(tn.w->tensor);
-            auto lt = locked_tensors->find(name);
-            if (lt != locked_tensors->end()) {
-                const ggml_type mc = tensor_type_fallback(qs, tn.w->tensor, lt->second);
-                int idx = -1;
-                for (int j = 0; j < (int)tn.candidates.size(); ++j) {
-                    if (tn.candidates[j].type == mc) {
-                        idx = j;
-                        break;
-                    }
+            for (int64_t i = 0; i < limit; ++i) {
+                const int64_t r = offset + std::llround(i * stride);
+                if (r >= nrows) {
+                    break;
                 }
 
-                if (idx == -1) {
-                    // Pinned type was pareto-pruned or not evaluated; add with unknown error
-                    type_scores ts;
-                    ts.type = mc;
-                    ts.bpw = (float)tensor_bpw(tn.w->tensor, mc);
-                    ts.bytes = tensor_bytes(tn.w->tensor, mc);
-                    ts.error = std::numeric_limits<float>::quiet_NaN();
-                    tn.candidates.push_back(ts);
-                    idx = (int)tn.candidates.size() - 1;
+                const size_t offs = ((size_t) slice * nrows + r) * row_nbytes;
+                const uint8_t * src;
+                if (stream_rows) {
+                    std::lock_guard<std::mutex> lock(loader_mutex);
+                    src = (const uint8_t *) ml.load_data_range(*tw, offs, row_nbytes, sc.data.data());
+                } else {
+                    src = whole + offs;
                 }
 
-                tn.choice = idx;
-                pinned_tensors.push_back(std::move(tn));
-            } else {
-                variable_tensors.push_back(std::move(tn));
+                sc.sample.resize(sc.sample.size() + n_per_row);
+                float * dst = sc.sample.data() + sc.sample.size() - n_per_row;
+                if (src_type == GGML_TYPE_F32) {
+                    std::memcpy(dst, src, n_per_row * sizeof(float));
+                } else if (to_float) {
+                    to_float(src, dst, n_per_row);
+                } else {
+                    throw std::runtime_error(format("unsupported source type %s for sampling", ggml_type_name(src_type)));
+                }
+                rows_sample[slice]++;
             }
         }
+    }
+    const float * sample = sc.sample.data();
+    const int64_t n_sampled = sc.sample.size() / std::max<int64_t>(1, n_per_row);
 
-        all_tensors = std::move(variable_tensors);
+    // ffn_down has heavy outliers: its low-bit candidates are measured on rows clipped at 4 sigma, which is what
+    // a rotation that spreads the outlier energy would leave
+    const bool outlier_heavy = imatrix_name.find("ffn_down") != std::string::npos;
+    if (outlier_heavy) {
+        sc.smoothed.resize(sc.sample.size());
+        for (int64_t r = 0; r < n_sampled; ++r) {
+            const float * src = sample + r * n_per_row;
+            float * dst = sc.smoothed.data() + r * n_per_row;
+
+            double mean = 0.0, m2 = 0.0;
+            for (int64_t i = 0; i < n_per_row; ++i) {
+                const double delta = src[i] - mean;
+                mean += delta / (i + 1);
+                m2   += delta * (src[i] - mean);
+            }
+            const float center   = mean;
+            const float variance = m2 / n_per_row;
+            const float clip     = 4.0f * std::sqrt(std::max(0.0f, variance));
+
+            for (int64_t i = 0; i < n_per_row; ++i) {
+                dst[i] = clip > 1e-4f ? std::clamp(src[i], center - clip, center + clip) : src[i];
+            }
+        }
     }
 
-    size_t pinned_bytes = 0;
-    for (const auto & tc : pinned_tensors) { pinned_bytes += tc.candidates[tc.choice].bytes; }
-
-    size_t min_total_bytes = 0;
-    size_t max_total_bytes = 0;
-    for (const auto & tn : all_tensors) {
-        min_total_bytes += tn.candidates.front().bytes;
-        max_total_bytes += tn.candidates.back().bytes;
+    bool mismatch = false;
+    const float * vals = broadcast_side_data(values,      imatrix_name, ne2, n_per_row, sc.values,      mismatch);
+    const float * acts = broadcast_side_data(activations, imatrix_name, ne2, n_per_row, sc.activations, mismatch);
+    if (mismatch) {
+        std::lock_guard<std::mutex> lock(log_mutex);
+        LLAMA_LOG_WARN("%s: side data mismatch for %s\n", BPW_FUNC, name.c_str());
     }
 
-    size_t total_budget_bytes = 0;
-    size_t total_fixed_bytes = nq_bytes + pinned_bytes;
-    if (qs.params->target_size != -1) {
-        total_fixed_bytes += gguf_get_meta_size(ml.metadata);
-        total_budget_bytes = (size_t)qs.params->target_size;
-    } else {
-        total_budget_bytes = std::llround(qs.params->target_bpw * (double)n_elements / 8.0);
+    // The error is weighted by the values capped, in every slice, at exp(median + 4 * 1.4826 * MAD) of their
+    // logarithms: the counterpart for the activations of the 4 sigma clip of the weights.
+    const float * vals_capped = nullptr;
+    if (vals) {
+        sc.capped.assign(vals, vals + (size_t) ne2 * n_per_row);
+        std::vector<float> logs;
+        for (int64_t s = 0; s < ne2; ++s) {
+            float * slice = sc.capped.data() + s * n_per_row;
+            logs.clear();
+            for (int64_t j = 0; j < n_per_row; ++j) {
+                if (slice[j] > 0.0f) {
+                    logs.push_back(std::log(slice[j]));
+                }
+            }
+            if (logs.size() < 8 || logs.size() < (size_t) n_per_row / 2) {
+                continue;
+            }
+
+            const auto mid = logs.begin() + logs.size() / 2;
+            std::nth_element(logs.begin(), mid, logs.end());
+            const float med = *mid;
+            for (auto & d : logs) {
+                d = std::fabs(d - med);
+            }
+            std::nth_element(logs.begin(), mid, logs.end());
+            const float mad = *mid;
+            if (mad <= 1e-6f * std::max(1.0f, std::fabs(med))) {
+                continue;
+            }
+
+            const float cap = std::exp(med + 4.0f * 1.4826f * mad);
+            for (int64_t j = 0; j < n_per_row; ++j) {
+                slice[j] = std::min(slice[j], cap);
+            }
+        }
+        vals_capped = sc.capped.data();
     }
 
-    size_t pinned_min_bytes = 0;
-    for (const auto & tc : pinned_tensors) { pinned_min_bytes += tc.candidates.front().bytes; }
+    const bool use_wce = vals && acts && is_angle_sensitive(imatrix_name);
+    sc.row_norms.clear();
+    for (int64_t s = 0, row = 0; s < ne2; ++s) {
+        const float * v = vals ? vals_capped + s * n_per_row : nullptr;
+        const float * a = acts ? acts + s * n_per_row : nullptr;
+        for (int64_t r = 0; r < rows_sample[s]; ++r, ++row) {
+            const float * x = sample + row * n_per_row;
+            double sum = 0.0;
+            if (use_wce) {
+                for (int64_t j = 0; j < n_per_row; ++j) {
+                    sum += (double) x[j] * x[j] * (double) std::max(0.0f, v[j]);
+                }
+            } else if (v && a) {
+                double bias = 0.0;
+                for (int64_t j = 0; j < n_per_row; ++j) {
+                    const double a_j      = a[j];
+                    const double variance = std::max(0.0, (double) v[j] - a_j * a_j);
+                    sum  += variance * x[j] * x[j];
+                    bias += a_j * x[j];
+                }
+                sum += bias * bias;
+            } else if (v) {
+                for (int64_t j = 0; j < n_per_row; ++j) {
+                    sum += std::max(0.0f, v[j]) * x[j] * x[j];
+                }
+            } else {
+                for (int64_t j = 0; j < n_per_row; ++j) {
+                    sum += x[j] * x[j];
+                }
+            }
+            sc.row_norms.push_back(sum);
+        }
+    }
 
-    const size_t min_bytes = total_fixed_bytes + min_total_bytes;
-    const size_t unpinned_min_bytes = min_bytes - pinned_bytes + pinned_min_bytes;
-    const bool clamped = total_budget_bytes < min_bytes;
+    // ill-conditioned weights get a larger error, squashed from [1, inf) to [1, 5]
+    float kappa_factor = 1.0f;
+    if (statistics && !statistics->empty()) {
+        const float kappa = sample_condition_number(sc.sample, n_per_row, n_sampled);
+        kappa_factor = std::isfinite(kappa) ? 1.0f + 4.0f * std::tanh(0.15f * std::log(kappa)) : 5.0f;
+    }
+    const auto cnif_it = cnif.find(imatrix_name);
+    const float scaling_factor = (cnif_it != cnif.end() ? cnif_it->second : 1.0f) * kappa_factor;
 
-    auto size_str = [&](const size_t bytes) {
-        return qs.params->target_size != -1 ? format("%zu bytes", bytes) : format("%.4f bpw", (double)bytes * 8.0 / n_elements);
+    // the IQ types need an imatrix
+    std::vector<ggml_type> types;
+    for (const ggml_type type : bpw_types) {
+        if ((is_iq_type(type) && !vals) || qs.ignored_types[type]) {
+            continue;
+        }
+        const ggml_type fitting = fitting_type(tensor, type);
+        if (!qs.ignored_types[fitting]) {
+            types.push_back(fitting);
+        }
+    }
+    std::sort(types.begin(), types.end());
+    types.erase(std::unique(types.begin(), types.end()), types.end());
+
+    // attention projections feed inner products, which low-bit errors distort more
+    const bool ip_sensitive = has_any(imatrix_name, { "attn_q", "attn_k", "attn_o", "attn_v" });
+
+    tn.n_elements = ggml_nelements(tensor);
+    for (const ggml_type type : types) {
+        if (poll_interrupt()) {
+            return std::nullopt;
+        }
+        const float nominal_bpw = (float) ggml_type_size(type) * 8.0f / (float) ggml_blck_size(type);
+
+        double error = quant_error(tensor, type, outlier_heavy && nominal_bpw < 3.0f ? sc.smoothed : sc.sample, rows_sample,
+                vals, vals_capped, acts, use_wce, sc);
+        if (ip_sensitive) {
+            error *= 1.0f + 0.5f * std::pow(2.0f, 3.0f - nominal_bpw);
+        }
+
+        bpw_candidate c;
+        c.type  = type;
+        c.bpw   = (float) tensor_bpw_as(tensor, type);
+        c.bytes = tensor_bytes_as(tensor, type);
+        c.error = error * scaling_factor;
+        if (c.bytes != 0) {
+            tn.candidates.push_back(c);
+        }
+    }
+
+    if (tn.candidates.empty()) {
+        add_fallback_candidate(tn);
+    }
+
+    auto & cs = tn.candidates;
+    std::sort(cs.begin(), cs.end(), [](const bpw_candidate & a, const bpw_candidate & b) {
+        if (a.bytes != b.bytes) {
+            return a.bytes < b.bytes;
+        }
+        return a.error != b.error ? a.error < b.error : a.type < b.type;
+    });
+    std::vector<bpw_candidate> hull;
+    double min_error = BPW_INF;
+    size_t last_bytes = SIZE_MAX;
+    for (const auto & c : cs) {
+        if (c.bytes != last_bytes && c.error < min_error) {
+            min_error = c.error;
+            hull.push_back(c);
+        }
+        last_bytes = c.bytes;
+    }
+    if (hull.size() >= 3) {
+        const auto cross = [](const bpw_candidate & a, const bpw_candidate & b, const bpw_candidate & c) {
+            return ((double) b.bytes - (double) a.bytes) * (c.error - a.error) - ((double) c.bytes - (double) a.bytes) * (b.error - a.error);
+        };
+        std::vector<bpw_candidate> convex;
+        for (const auto & c : hull) {
+            while (convex.size() >= 2 && cross(convex[convex.size() - 2], convex.back(), c) <= BPW_EPS) {
+                convex.pop_back();
+            }
+            convex.push_back(c);
+        }
+        hull.swap(convex);
+    }
+    cs.swap(hull);
+
+    tn.choice  = 0;
+    tn.min_bpw = cs.front().bpw;
+    tn.max_bpw = cs.back().bpw;
+    return tn;
+}
+
+std::vector<bpw_tensor> bpw_search::measure_all() {
+    std::vector<std::optional<bpw_tensor>> results(tensors.size());
+    std::atomic<size_t> next{0};
+    std::atomic<bool>   failed{false};
+    std::exception_ptr  error;
+    std::mutex loader_mutex, log_mutex, error_mutex;
+
+    const auto work = [&] {
+        try {
+            scratch sc;
+            while (!failed.load(std::memory_order_relaxed) && !poll_interrupt()) {
+                const size_t i = next.fetch_add(1);
+                if (i >= tensors.size()) {
+                    break;
+                }
+                if (!can_quantize(tensors[i]->tensor)) {
+                    continue;
+                }
+                results[i] = measure(tensors[i], sc, loader_mutex, log_mutex);
+                if (!results[i]) {
+                    break;
+                }
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(error_mutex);
+            if (!failed.exchange(true)) {
+                error = std::current_exception();
+            }
+        }
     };
 
-    const std::string requested = qs.params->target_size != -1 ? format("file size %zu", total_budget_bytes) : format("bpw %.4f", qs.params->target_bpw);
-    size_t budget_bytes = 0;
-    if (!clamped) {
-        budget_bytes = total_budget_bytes - total_fixed_bytes;
-        if (!pinned_tensors.empty() && budget_bytes > max_total_bytes) {
-            LLAMA_LOG_WARN("\t%s: target %s is not reachable with the pinned tensors (maximum ~%s); clamping to maximum\n",
-                func, requested.c_str(), size_str(total_fixed_bytes + max_total_bytes).c_str());
-        }
-    } else {
-        if (total_budget_bytes >= unpinned_min_bytes) {
-            throw std::runtime_error(format("%s: target %s is not reachable with the pinned tensors (minimum ~%s)",
-                func, requested.c_str(), size_str(min_bytes).c_str()));
-        }
-
-        const std::string pinned_min = pinned_tensors.empty() ? "" : format(" (~%s with the pinned tensors)", size_str(min_bytes).c_str());
-        LLAMA_LOG_WARN("\t%s: requested %s is smaller than minimum possible model size (~%s); clamping to minimum%s\n",
-            func, requested.c_str(), size_str(unpinned_min_bytes).c_str(), pinned_min.c_str());
-
-        budget_bytes = min_total_bytes;
+    std::vector<std::thread> threads;
+    for (int i = 0; i < n_workers(); ++i) {
+        threads.emplace_back(work);
+    }
+    for (auto & t : threads) {
+        t.join();
+    }
+    if (error) {
+        std::rethrow_exception(error);
     }
 
-    // pins starve the selection process when remaining bpw is below boost_taper
-    if (!pinned_tensors.empty() && !all_tensors.empty()) {
-        size_t pinned_elements = 0;
-        for (const auto & tc : pinned_tensors) { pinned_elements += tc.n_elements; }
-        size_t rest_elements = 0;
-        for (const auto & tn : all_tensors) { rest_elements += tn.n_elements; }
-
-        const size_t other_fixed_bytes = total_fixed_bytes - pinned_bytes;
-        const double shared_bpw = std::max(0.0, 8.0 * ((double)total_budget_bytes - (double)other_fixed_bytes) / (double)(pinned_elements + rest_elements));
-        const double rest_bpw = 8.0 * (double)std::min(budget_bytes, max_total_bytes) / (double)rest_elements;
-        LLAMA_LOG_INFO("\t%s: pinning %zu tensors (%.2f%% of weights) leaves %.4f bpw available for the rest\n",
-            func, pinned_tensors.size(), 100.0 * pinned_elements / (pinned_elements + rest_elements), rest_bpw);
-
-        if (!clamped && rest_bpw < boost_taper && shared_bpw >= boost_taper) {
-            LLAMA_LOG_WARN("\t%s: remaining bpw is below the %.1f safety limit; model's quality may be severely compromised\n", func, boost_taper);
+    std::vector<bpw_tensor> all;
+    for (auto & r : results) {
+        if (r) {
+            all.push_back(std::move(*r));
         }
     }
+    return all;
+}
 
-    // Get the types' override
-    auto build_mix = [&]() -> std::unordered_map<std::string, ggml_type> {
-        std::unordered_map<std::string, ggml_type> quant_mix;
-        std::unordered_map<std::string, const type_choice *> optimized;
-        std::unordered_map<std::string, const type_choice *> pinned;
-        optimized.reserve(all_tensors.size());
-        for (const auto & tn : all_tensors) { optimized[ggml_get_name(tn.w->tensor)] = & tn; }
-        pinned.reserve(pinned_tensors.size());
-        for (const auto & tn : pinned_tensors) { pinned[ggml_get_name(tn.w->tensor)] = & tn; }
+// Chooses for every free tensor the candidate that minimizes the total error within budget bytes: a Lagrangian
+// relaxation whose multiplier is found by bisection, then greedy steps for the bytes that are left.
+void bpw_search::auction(size_t budget) {
+    auto & ts = free_tensors;
 
-        LLAMA_LOG_INFO("\t%s: tensor quantization mix:\n", func);
-        for (const auto * tn : tensors) {
-            const std::string name = ggml_get_name(tn->tensor);
-
-            auto pd = pinned.find(name);
-            bool is_pinned = pd != pinned.end();
-            const auto * tn_ptr = is_pinned ? pd->second : nullptr;
-
-            if (!tn_ptr) {
-                auto opt = optimized.find(name);
-                if (opt != optimized.end()) { tn_ptr = opt->second; }
-            }
-
-            if (tn_ptr) {
-                const auto & tp = * tn_ptr;
-                const auto & choice = tp.candidates[tp.choice];
-
-                LLAMA_LOG_INFO("\t%s: %45s %s\t%8s, \t%1.4f bpw,\terror: %.4f%s\n",
-                    func,
-                    name.c_str(),
-                    tp.boost > 1.0f ? "⬆︎" : "-",
-                    ggml_type_name(choice.type),
-                    choice.bpw,
-                    choice.error,
-                    is_pinned ? " (pinned)" : "");
-
-                quant_mix[name] = choice.type;
-            }
+    size_t min_bytes = 0, max_bytes = 0;
+    for (const auto & tn : ts) {
+        min_bytes += tn.candidates.front().bytes;
+        max_bytes += tn.candidates.back().bytes;
+    }
+    if (budget <= min_bytes || budget >= max_bytes) {
+        for (auto & tn : ts) {
+            tn.choice = budget <= min_bytes ? 0 : (int) tn.candidates.size() - 1;
         }
-
-        return quant_mix;
-    };
-
-    if (budget_bytes <= min_total_bytes) {
-        for(auto & tn : all_tensors) { tn.choice = 0; }
-        return build_mix();
-    }
-    if (budget_bytes >= max_total_bytes) {
-        for(auto & tn : all_tensors) { tn.choice = (int)tn.candidates.size() - 1; }
-        return build_mix();
+        return;
     }
 
-    // Certain tensors have a higher impact on model quality, so they get a boost
-    size_t total_elements = 0;
-    for (const auto & tn : all_tensors) { total_elements += tn.n_elements; }
-    const double global_bpw = 8.0 * (double)budget_bytes / (double)total_elements;
-    for (auto & tn : all_tensors) {
-        const std::string tensor_name = ggml_get_name(tn.w->tensor);
-        if (tensor_name.find("ffn_down.weight") != std::string::npos) {
-            if (global_bpw < boost_taper) {
-                for (auto & candidate : tn.candidates) { candidate.error *= 1.0 + std::pow(2.0, 3.0 - candidate.bpw); }
-            } else {
-                tn.boost = ffn_down_boost;
-            }
-        } else if (tensor_name == "output.weight") {
-            tn.boost = output_boost;
-        } else if (tensor_name.find("attn_v") != std::string::npos) {
-            tn.boost = attn_v_boost;
-        } else if (qs.has_tied_embeddings && tensor_name == "token_embd.weight" && global_bpw >= boost_taper) {
-            const double embd_share = (double)tn.n_elements / (double)total_elements;
-            tn.boost = embd_share <= 0.10 ? tied_embd_boost : (float)std::max(1.25, (double)tied_embd_boost * (1.0 - 3.0 * (embd_share - 0.10)));
-        }
-    }
-
-    // Minimize error subject to a size target constraint
-    auto lagrangian_relaxation = [&](const double mu, std::vector<int> & choices, size_t & bytes, double & cost) {
-        choices.resize(all_tensors.size());
-        bytes = 0;
-        cost = 0.0;
-        for (size_t i = 0; i < all_tensors.size(); ++i) {
-            const auto & tn = all_tensors[i];
-            const double eff_mu = mu / tn.boost; // boosted tensors get a lower penalty
+    // the choices that minimize error + mu * bits, a boosted tensor paying less for its bits; returns their bytes
+    const auto relax = [&](double mu, std::vector<int> & choices) {
+        size_t bytes = 0;
+        choices.resize(ts.size());
+        for (size_t i = 0; i < ts.size(); ++i) {
+            const auto & cs = ts[i].candidates;
+            const double eff_mu = mu / ts[i].boost;
             int best = 0;
-            for(int j = 1; j < (int)tn.candidates.size(); ++j) {
-                double lr = (tn.candidates[j].error - tn.candidates[best].error) + eff_mu * ((double)tn.candidates[j].bytes - (double)tn.candidates[best].bytes) * 8.0;
-                if (lr < -EPSILON || (std::abs(lr) <= EPSILON && tn.candidates[j].bytes < tn.candidates[best].bytes)) {
+            for (int j = 1; j < (int) cs.size(); ++j) {
+                const double lr = (cs[j].error - cs[best].error) + eff_mu * ((double) cs[j].bytes - (double) cs[best].bytes) * 8.0;
+                if (lr < -BPW_EPS || (std::abs(lr) <= BPW_EPS && cs[j].bytes < cs[best].bytes)) {
                     best = j;
                 }
             }
-
             choices[i] = best;
-            bytes += tn.candidates[best].bytes;
-            cost += tn.candidates[best].error;
+            bytes += cs[best].bytes;
+        }
+        return bytes;
+    };
+    const auto set_choices = [&](const std::vector<int> & choices) {
+        for (size_t i = 0; i < ts.size(); ++i) {
+            ts[i].choice = choices[i];
+        }
+    };
+    const auto bytes_now = [&] {
+        size_t bytes = 0;
+        for (const auto & tn : ts) {
+            bytes += tn.chosen().bytes;
+        }
+        return bytes;
+    };
+    const auto cost_now = [&] {
+        double cost = 0.0;
+        for (const auto & tn : ts) {
+            cost += tn.boost * tn.chosen().error;
+        }
+        return cost;
+    };
+
+    std::vector<int> ch_lo, ch_mid, ch_under, ch_over; // at mu 0, and the closest to the budget from below and above
+    relax(0.0, ch_lo);
+
+    double mu_lo = 0.0;
+    double mu_hi = 1.0;
+    for (int i = 0; i < 60 && relax(mu_hi, ch_mid) > budget; ++i) {
+        mu_hi *= 2.0;
+    }
+
+    double gap_under = BPW_INF;
+    double gap_over  = BPW_INF;
+    for (int i = 0; i < 40; ++i) {
+        const double mu    = 0.5 * (mu_lo + mu_hi);
+        const size_t bytes = relax(mu, ch_mid);
+        const double gap   = std::abs((double) bytes - (double) budget);
+        const bool   over  = bytes > budget;
+
+        (over ? mu_lo : mu_hi) = mu;
+        if (gap < (over ? gap_over : gap_under)) {
+            (over ? gap_over : gap_under) = gap;
+            (over ? ch_over : ch_under)   = ch_mid;
+        }
+    }
+    set_choices(ch_under.empty() ? ch_over : ch_under);
+
+    struct upgrade {
+        int    index;
+        int    next_choice;
+        double score;
+
+        bool operator<(const upgrade & other) const { return score < other.score; }
+    };
+
+    const auto spend_rest = [&] {
+        size_t used = bytes_now();
+        std::priority_queue<upgrade> queue;
+
+        const auto offer = [&](int i) {
+            const auto & tn = ts[i];
+            const int next = tn.choice + 1;
+            if (next >= (int) tn.candidates.size()) {
+                return;
+            }
+            const double gain  = std::max(0.0, tn.chosen().error - tn.candidates[next].error);
+            const double bytes = (double) (tn.candidates[next].bytes - tn.chosen().bytes);
+            if (bytes > BPW_EPS) {
+                queue.push({ i, next, gain / bytes * tn.boost });
+            }
+        };
+        for (size_t i = 0; i < ts.size(); ++i) {
+            offer((int) i);
+        }
+
+        while (!queue.empty()) {
+            const upgrade top = queue.top();
+            queue.pop();
+
+            auto & tn = ts[top.index];
+            if (tn.choice >= top.next_choice) {
+                continue;
+            }
+            const size_t delta = tn.candidates[top.next_choice].bytes - tn.chosen().bytes;
+            if (used + delta <= budget) {
+                used += delta;
+                tn.choice = top.next_choice;
+                offer(top.index);
+            }
         }
     };
 
-    // Binary search for mu then greedy upgrade upwards followed by greedy upgrade downwards of any leftover budget
-    auto run_auction = [&](const size_t budget) {
-        size_t min_bytes = 0;
-        size_t max_bytes = 0;
-        for (const auto & tn : all_tensors) {
-            min_bytes += tn.candidates.front().bytes;
-            max_bytes += tn.candidates.back().bytes;
-        }
+    spend_rest();
 
-        if (budget <= min_bytes) {
-            for (auto & tn : all_tensors) { tn.choice = 0; }
-            return;
-        }
-
-        if (budget >= max_bytes) {
-            for (auto & tn : all_tensors) { tn.choice = (int)tn.candidates.size() - 1; }
-            return;
-        }
-
-        // Binary search for mu
-        double mu_lo = 0.0;
-        double mu_hi = 1.0;
-        std::vector<int> ch_lo;
-        std::vector<int> ch_hi;
-        std::vector<int> ch_under;
-        std::vector<int> ch_over;
-        size_t bt_lo;
-        size_t bt_hi;
-        size_t bt_mid;
-        double dummy;
-
-        lagrangian_relaxation(mu_lo, ch_lo, bt_lo, dummy);
-        int safety = 0;
-
-        do {
-            lagrangian_relaxation(mu_hi, ch_hi, bt_hi, dummy);
-            if (bt_hi <= budget || bt_hi == std::numeric_limits<size_t>::max()) { break; }
-            mu_hi *= 2.0;
-        } while(++safety < 60);
-
-        double gap_under = LQ_INFINITE;
-        double gap_over = LQ_INFINITE;
-
-        for(int i = 0; i < 40; ++i) {
-            double mu = 0.5 * (mu_lo + mu_hi);
-            std::vector<int> ch_mid;
-            double cost_mid = 0.0;
-            lagrangian_relaxation(mu, ch_mid, bt_mid, cost_mid);
-
-            double gap = std::abs((double)bt_mid - (double)budget);
-            if (bt_mid > budget) {
-                mu_lo = mu;
-                if (gap < gap_over) {
-                    gap_over = gap;
-                    ch_over = ch_mid;
-                }
-            } else {
-                mu_hi = mu;
-                if (gap < gap_under) {
-                    gap_under = gap;
-                    ch_under = ch_mid;
-                }
-            }
-        }
-
-        if (!ch_under.empty()) {
-            for(size_t i = 0; i < all_tensors.size(); ++i) { all_tensors[i].choice = ch_under[i]; }
-        }
-        else if (!ch_over.empty()) {
-            for(size_t i = 0; i < all_tensors.size(); ++i) { all_tensors[i].choice = ch_over[i]; }
-        }
-        else if (bt_hi <= budget && !ch_hi.empty()) {
-            for(size_t i = 0; i < all_tensors.size(); ++i) { all_tensors[i].choice = ch_hi[i]; }
-        }
-        else {
-            for(auto& tn : all_tensors) { tn.choice = 0; }
-        }
-
-        auto current_bytes = [&] {
-            size_t cb = 0;
-            for(const auto & tn : all_tensors) { cb += tn.candidates[tn.choice].bytes; }
-            return cb;
-        };
-
-        struct tensor_upgrade {
-            int index;
-            int next_choice;
-            double score;
-            bool operator<(const tensor_upgrade & other) const {
-                return score < other.score;
-            }
-        };
-
-        // greedy upwards/downwards upgrades in case there is budget left
-        auto allocate_remaining = [&] {
-            size_t cb = current_bytes();
-            std::priority_queue<tensor_upgrade> queue;
-
-            auto push_next = [&](const int i) {
-                const auto & tn = all_tensors[i];
-                int next = tn.choice + 1;
-                if (next < (int)tn.candidates.size()) {
-                    const double err = std::max(0.0, tn.candidates[tn.choice].error - tn.candidates[next].error);
-                    auto bytes = (double)(tn.candidates[next].bytes - tn.candidates[tn.choice].bytes);
-                    if (bytes > EPSILON) {
-                        double ratio = err / bytes;
-                        ratio *= tn.boost; // boosted tensors get a higher priority
-                        queue.push({i, next, ratio});
-                    }
-                }
-            };
-
-            for (size_t i = 0; i < all_tensors.size(); ++i) { push_next((int)i); }
-
-            while (!queue.empty()) {
-                auto top = queue.top();
-                queue.pop();
-
-                int i = top.index;
-                int next = top.next_choice;
-                if (all_tensors[i].choice >= next) { continue; }
-
-                size_t delta_bt = all_tensors[i].candidates[next].bytes - all_tensors[i].candidates[all_tensors[i].choice].bytes;
-                if (cb + delta_bt <= budget) {
-                    cb += delta_bt;
-                    all_tensors[i].choice = next;
-                    push_next(i);
-                }
-            }
-        };
-
-        // upwards upgrade
-        allocate_remaining();
-
-        // upgrade cannot swap one large for several small so we try downwards too
-        auto total_cost = [&] {
-            double cost = 0.0;
-            for (const auto & tn : all_tensors) { cost += tn.boost * tn.candidates[tn.choice].error; }
-            return cost;
-        };
-
-        std::vector<int> under_choices(all_tensors.size());
-        for (size_t i = 0; i < all_tensors.size(); ++i) { under_choices[i] = all_tensors[i].choice; }
-        const double under_cost = total_cost();
-
-        const std::vector<int> & over = ch_over.empty() ? ch_lo : ch_over;
-        for (size_t i = 0; i < all_tensors.size(); ++i) { all_tensors[i].choice = over[i]; }
-
-        // drop the step with the least boosted error per byte, counting no more bytes than are still over budget
-        size_t cb = current_bytes();
-        while (cb > budget) {
-            int best = -1;
-            double best_score = LQ_INFINITE;
-            for (size_t i = 0; i < all_tensors.size(); ++i) {
-                const auto & tn = all_tensors[i];
-                if (tn.choice == 0) { continue; }
-                const double err = tn.boost * std::max(0.0, tn.candidates[tn.choice - 1].error - tn.candidates[tn.choice].error);
-                const size_t freed = tn.candidates[tn.choice].bytes - tn.candidates[tn.choice - 1].bytes;
-                const double score = err / (double)std::min(freed, cb - budget);
-                if (score < best_score) {
-                    best_score = score;
-                    best = (int)i;
-                }
-            }
-
-            if (best < 0) { break; }
-            auto & tn = all_tensors[best];
-            cb -= tn.candidates[tn.choice].bytes - tn.candidates[tn.choice - 1].bytes;
-            --tn.choice;
-        }
-
-        allocate_remaining();
-        if (current_bytes() > budget || total_cost() >= under_cost * (1.0 - downward_threshold)) {
-            for (size_t i = 0; i < all_tensors.size(); ++i) { all_tensors[i].choice = under_choices[i]; }
-        }
-    };
-
-    run_auction(budget_bytes);
-
-    // Dense ffn_down cap
-    if (global_bpw >= boost_taper) {
-        const std::regex dense_ffn_down("blk\\.[0-9]+\\.ffn_down\\.weight");
-        std::vector<size_t> role;
-        for (size_t i = 0; i < all_tensors.size(); ++i) {
-            if (std::regex_match(std::string(ggml_get_name(all_tensors[i].w->tensor)), dense_ffn_down)) {
-                role.push_back(i);
-            }
-        }
-
-        if (role.size() >= 8) {
-            std::vector<double> role_bpw;
-            role_bpw.reserve(role.size());
-            for (const size_t i : role) { role_bpw.push_back(all_tensors[i].candidates[all_tensors[i].choice].bpw); }
-            std::sort(role_bpw.begin(), role_bpw.end());
-            const size_t mid = role_bpw.size() / 2;
-            const double median_bpw = role_bpw.size() % 2 ? role_bpw[mid] : 0.5 * (role_bpw[mid - 1] + role_bpw[mid]);
-
-            std::vector<size_t> outlier;
-            for (const size_t i : role) {
-                if (median_bpw - (double)all_tensors[i].candidates[all_tensors[i].choice].bpw > 2.0) { outlier.push_back(i); }
-            }
-
-            if (!outlier.empty()) {
-                // nominal-bpw tie break: K-quants first, then IQ, then legacy
-                auto family_rank = [&](const ggml_type gt) {
-                    switch (gt) {
-                        case GGML_TYPE_Q2_K:
-                        case GGML_TYPE_Q3_K:
-                        case GGML_TYPE_Q4_K:
-                        case GGML_TYPE_Q5_K:
-                        case GGML_TYPE_Q6_K:
-                            return 0;
-                        default:
-                            return is_iq(gt) ? 1 : 2;
-                    }
-                };
-
-                ggml_type fill = GGML_TYPE_Q8_0;
-                double fill_bpw = LQ_INFINITE;
-                int fill_rank = 3;
-                for (const ggml_type t : quant_types) {
-                    if (!ggml_is_quantized(t)) { continue; }
-                    if (qs.ignored_types[t]) { continue; }
-                    const double nominal = (double)ggml_type_size(t) * 8.0 / (double)ggml_blck_size(t);
-                    if (nominal < median_bpw) { continue; }
-                    const int rank = family_rank(t);
-                    if (nominal < fill_bpw || (nominal == fill_bpw && rank < fill_rank)) {
-                        fill = t;
-                        fill_bpw = nominal;
-                        fill_rank = rank;
-                    }
-                }
-
-                if (fill_bpw == LQ_INFINITE && qs.ignored_types[fill]) {
-                    LLAMA_LOG_WARN("\t%s: ffn_down type %s is ignored by --target-exclude, keeping the auto-selected type\n", func, ggml_type_name(fill));
-                } else {
-                    size_t locked_bytes = 0;
-                    std::vector<type_choice> remaining;
-                    remaining.reserve(all_tensors.size());
-                    for (size_t i = 0; i < all_tensors.size(); ++i) {
-                        auto & tn = all_tensors[i];
-                        if (!std::binary_search(outlier.begin(), outlier.end(), i)) {
-                            remaining.push_back(std::move(tn));
-                            continue;
-                        }
-
-                        const ggml_tensor * tensor = tn.w->tensor;
-                        const ggml_type mc = make_compatible(tensor, fill);
-                        if (qs.ignored_types[mc]) {
-                            // the fill resolution is barred - keep the auction-chosen type
-                            remaining.push_back(std::move(tn));
-                            continue;
-                        }
-                        int idx = -1;
-                        for (int j = 0; j < (int)tn.candidates.size(); ++j) {
-                            if (tn.candidates[j].type == mc) { idx = j; break; }
-                        }
-
-                        if (idx == -1) {
-                            type_scores ts;
-                            ts.type = mc;
-                            ts.bpw = (float)tensor_bpw(tensor, mc);
-                            ts.bytes = tensor_bytes(tensor, mc);
-                            ts.error = std::numeric_limits<float>::quiet_NaN();
-                            tn.candidates.push_back(ts);
-                            idx = (int)tn.candidates.size() - 1;
-                        }
-
-                        tn.choice = idx;
-                        locked_bytes += tn.candidates[idx].bytes;
-                        pinned_tensors.push_back(std::move(tn));
-                    }
-
-                    all_tensors = std::move(remaining);
-                    run_auction(budget_bytes > locked_bytes ? budget_bytes - locked_bytes : 0);
-                }
-            }
-        }
+    std::vector<int> under(ts.size());
+    for (size_t i = 0; i < ts.size(); ++i) {
+        under[i] = ts[i].choice;
     }
+    const double under_cost = cost_now();
 
-    // Expert down-projection cap
-    if (global_bpw < boost_taper) {
-        const std::regex expert_ffn_down("blk\\.[0-9]+\\.ffn_down_exps\\.weight");
-        const std::regex expert_ffn_gate("blk\\.[0-9]+\\.ffn_gate_exps\\.weight");
-        const std::regex expert_ffn_up  ("blk\\.[0-9]+\\.ffn_up_exps\\.weight");
-
-        // Element-weighted mean of the chosen bpw
-        auto mean_bpw = [&](const std::regex & re, std::vector<size_t> * members) -> double {
-            double num = 0.0;
-            double den = 0.0;
-            for (size_t i = 0; i < all_tensors.size(); ++i) {
-                const auto & tn = all_tensors[i];
-                if (!std::regex_match(std::string(ggml_get_name(tn.w->tensor)), re)) { continue; }
-                num += (double)tn.n_elements * (double)tn.candidates[tn.choice].bpw;
-                den += (double)tn.n_elements;
-                if (members) { members->push_back(i); }
+    // Steps up cannot trade one large tensor for several small ones, so the budget is also approached from above:
+    // drop the steps that cost the least error per byte, counting no more bytes than are still over the budget.
+    set_choices(ch_over.empty() ? ch_lo : ch_over);
+    for (size_t used = bytes_now(); used > budget; ) {
+        bpw_tensor * best = nullptr;
+        double best_score = BPW_INF;
+        for (auto & tn : ts) {
+            if (tn.choice == 0) {
+                continue;
             }
-
-            return den > 0.0 ? num / den : -1.0;
-        };
-
-        std::vector<size_t> role;
-        std::vector<size_t> siblings;
-        const double down_bpw = mean_bpw(expert_ffn_down, &role);
-        // mean_bpw appends so siblings gets both the gate and the up tensors
-        const double gate_bpw = mean_bpw(expert_ffn_gate, &siblings);
-        const double up_bpw = mean_bpw(expert_ffn_up,   &siblings);
-        const double sibling_bpw = std::max(gate_bpw, up_bpw);
-        std::sort(siblings.begin(), siblings.end());
-        if (!role.empty() && sibling_bpw > 0.0 && down_bpw > sibling_bpw) {
-            std::vector<size_t> outliers;
-            for (const size_t i : role) {
-                if ((double)all_tensors[i].candidates[all_tensors[i].choice].bpw > sibling_bpw) { outliers.push_back(i); }
-            }
-
-            if (!outliers.empty()) {
-                size_t locked_bytes = 0;
-                std::vector<type_choice> remaining;
-                remaining.reserve(all_tensors.size());
-                for (size_t i = 0; i < all_tensors.size(); ++i) {
-                    auto & tn = all_tensors[i];
-                    if (!std::binary_search(outliers.begin(), outliers.end(), i)) {
-                        if (std::binary_search(siblings.begin(), siblings.end(), i)) {
-                            locked_bytes += tn.candidates[tn.choice].bytes;
-                            pinned_tensors.push_back(std::move(tn));
-                            continue;
-                        }
-
-                        if (std::binary_search(role.begin(), role.end(), i)) {
-                            const ggml_type chosen = tn.candidates[tn.choice].type;
-                            std::vector<type_scores> kept;
-                            kept.reserve(tn.candidates.size());
-                            for (const auto & c : tn.candidates) {
-                                if ((double)c.bpw <= sibling_bpw) { kept.push_back(c); }
-                            }
-
-                            int new_choice = -1;
-                            for (int j = 0; j < (int)kept.size(); ++j) {
-                                if (kept[j].type == chosen) { new_choice = j; break; }
-                            }
-
-                            if (new_choice >= 0) {
-                                tn.candidates = std::move(kept);
-                                tn.choice     = new_choice;
-                            }
-                        }
-
-                        remaining.push_back(std::move(tn));
-                        continue;
-                    }
-
-                    int idx = -1;
-                    for (int j = 0; j < (int)tn.candidates.size(); ++j) {
-                        if ((double)tn.candidates[j].bpw > sibling_bpw) { continue; }
-                        if (idx == -1 || tn.candidates[j].bpw > tn.candidates[idx].bpw) { idx = j; }
-                    }
-
-                    if (idx == -1) {
-                        remaining.push_back(std::move(tn));
-                        continue;
-                    }
-
-                    tn.choice = idx;
-                    locked_bytes += tn.candidates[idx].bytes;
-                    pinned_tensors.push_back(std::move(tn));
-                }
-
-                all_tensors = std::move(remaining);
-                run_auction(budget_bytes > locked_bytes ? budget_bytes - locked_bytes : 0);
+            const auto & smaller = tn.candidates[tn.choice - 1];
+            const double err   = tn.boost * std::max(0.0, smaller.error - tn.chosen().error);
+            const size_t freed = tn.chosen().bytes - smaller.bytes;
+            const double score = err / (double) std::min(freed, used - budget);
+            if (score < best_score) {
+                best_score = score;
+                best = &tn;
             }
         }
+        if (!best) {
+            break;
+        }
+        used -= best->chosen().bytes - best->candidates[best->choice - 1].bytes;
+        best->choice--;
     }
+    spend_rest();
 
-    return build_mix();
+    // a gain of less than 8% is not trusted
+    if (bytes_now() > budget || cost_now() >= under_cost * (1.0 - 0.08)) {
+        set_choices(under);
+    }
 }
 
-// imatrix requirement check
-static bool tensor_requires_imatrix(const char * tensor_name, const ggml_type dst_type, const llama_ftype ftype) {
-    if (tensor_name_match_token_embd(tensor_name) || tensor_name_match_output_weight(tensor_name)) { return false; }
-    switch (dst_type) {
-        case GGML_TYPE_IQ3_XXS:
-        case GGML_TYPE_IQ2_XXS:
-        case GGML_TYPE_IQ2_XS:
-        case GGML_TYPE_IQ2_S:
-        case GGML_TYPE_IQ1_M:
-        case GGML_TYPE_IQ1_S:
-            return true;
-        case GGML_TYPE_Q2_K:
-            // as a general rule, the k-type quantizations don't require imatrix data.
-            // the only exception is Q2_K tensors that are part of a Q2_K_S file.
-            return ftype == LLAMA_FTYPE_MOSTLY_Q2_K_S;
-        default:
+static std::vector<size_t> matching_tensors(const std::vector<bpw_tensor> & ts, const char * pattern) {
+    const std::regex regex(pattern);
+    std::vector<size_t> res;
+    for (size_t i = 0; i < ts.size(); ++i) {
+        if (std::regex_match(ts[i].name(), regex)) {
+            res.push_back(i);
+        }
+    }
+    return res;
+}
+
+// moves the free tensors for which pin(index, tensor) is true to the pinned ones, as it left them, and spends the
+// rest of the budget on the others again
+template <typename F>
+static void pin_and_reallocate(bpw_search & search, size_t budget, F && pin) {
+    size_t pinned_bytes = 0;
+    std::vector<bpw_tensor> rest;
+    for (size_t i = 0; i < search.free_tensors.size(); ++i) {
+        auto & tn = search.free_tensors[i];
+        if (pin(i, tn)) {
+            pinned_bytes += tn.chosen().bytes;
+            search.pinned.push_back(std::move(tn));
+        } else {
+            rest.push_back(std::move(tn));
+        }
+    }
+    search.free_tensors = std::move(rest);
+    search.auction(budget > pinned_bytes ? budget - pinned_bytes : 0);
+}
+
+// A dense ffn_down that ended more than 2 bpw below the median of its role gets the smallest quantized type at or
+// above that median instead.
+void bpw_search::cap_dense_ffn_down(size_t budget) {
+    const std::vector<size_t> role = matching_tensors(free_tensors, "blk\\.[0-9]+\\.ffn_down\\.weight");
+    if (role.size() < 8) {
+        return;
+    }
+
+    std::vector<double> role_bpw;
+    for (const size_t i : role) {
+        role_bpw.push_back(free_tensors[i].chosen().bpw);
+    }
+    std::sort(role_bpw.begin(), role_bpw.end());
+    const size_t mid = role_bpw.size() / 2;
+    const double median_bpw = role_bpw.size() % 2 ? role_bpw[mid] : 0.5 * (role_bpw[mid - 1] + role_bpw[mid]);
+
+    std::vector<size_t> outliers;
+    for (const size_t i : role) {
+        if (median_bpw - (double) free_tensors[i].chosen().bpw > 2.0) {
+            outliers.push_back(i);
+        }
+    }
+    if (outliers.empty()) {
+        return;
+    }
+
+    // between types of the same nominal bpw: K-quants first, then IQ, then the legacy types
+    const auto family_rank = [](ggml_type type) {
+        return is_in(type, { GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K }) ? 0 : is_iq_type(type) ? 1 : 2;
+    };
+
+    ggml_type fill      = GGML_TYPE_Q8_0;
+    double    fill_bpw  = BPW_INF;
+    int       fill_rank = 3;
+    for (const ggml_type type : bpw_types) {
+        const double nominal = bits_per_weight(type);
+        if (!ggml_is_quantized(type) || qs.ignored_types[type] || nominal < median_bpw) {
+            continue;
+        }
+        const int rank = family_rank(type);
+        if (nominal < fill_bpw || (nominal == fill_bpw && rank < fill_rank)) {
+            fill      = type;
+            fill_bpw  = nominal;
+            fill_rank = rank;
+        }
+    }
+    if (fill_bpw == BPW_INF && qs.ignored_types[fill]) {
+        LLAMA_LOG_WARN("\t%s: ffn_down type %s is ignored by --target-exclude, keeping the auto-selected type\n", BPW_FUNC, ggml_type_name(fill));
+        return;
+    }
+
+    pin_and_reallocate(*this, budget, [&](size_t i, bpw_tensor & tn) {
+        if (!std::binary_search(outliers.begin(), outliers.end(), i)) {
             return false;
-    }
+        }
+        const ggml_type type = fitting_type(tn.w->tensor, fill);
+        if (qs.ignored_types[type]) {
+            return false;
+        }
+        tn.choice = tn.candidate_of(type);
+        return true;
+    });
 }
 
-// given a file type, get the default tensor type
-ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
-    switch (ftype) {
-        case LLAMA_FTYPE_MOSTLY_Q4_0: return GGML_TYPE_Q4_0;
-        case LLAMA_FTYPE_MOSTLY_Q4_1: return GGML_TYPE_Q4_1;
-        case LLAMA_FTYPE_MOSTLY_Q5_0: return GGML_TYPE_Q5_0;
-        case LLAMA_FTYPE_MOSTLY_Q5_1: return GGML_TYPE_Q5_1;
-        case LLAMA_FTYPE_MOSTLY_Q8_0: return GGML_TYPE_Q8_0;
-        case LLAMA_FTYPE_MOSTLY_F16:  return GGML_TYPE_F16;
-        case LLAMA_FTYPE_MOSTLY_BF16: return GGML_TYPE_BF16;
-        case LLAMA_FTYPE_ALL_F32:     return GGML_TYPE_F32;
-        case LLAMA_FTYPE_MOSTLY_Q1_0: return GGML_TYPE_Q1_0;
-        case LLAMA_FTYPE_MOSTLY_Q2_0: return GGML_TYPE_Q2_0;
+// Expert down-projections that ended above their gate and up siblings (by the element-weighted mean bpw) are
+// limited to the bpw of the siblings, which keep their types.
+void bpw_search::cap_expert_ffn_down(size_t budget) {
+    const auto mean_bpw = [&](const std::vector<size_t> & members) {
+        double num = 0.0;
+        double den = 0.0;
+        for (const size_t i : members) {
+            const auto & tn = free_tensors[i];
+            num += (double) tn.n_elements * (double) tn.chosen().bpw;
+            den += (double) tn.n_elements;
+        }
+        return den > 0.0 ? num / den : -1.0;
+    };
 
-        case LLAMA_FTYPE_MOSTLY_MXFP4_MOE: return GGML_TYPE_MXFP4;
+    const std::vector<size_t> role = matching_tensors(free_tensors, "blk\\.[0-9]+\\.ffn_down_exps\\.weight");
+    const std::vector<size_t> gate = matching_tensors(free_tensors, "blk\\.[0-9]+\\.ffn_gate_exps\\.weight");
+    const std::vector<size_t> up   = matching_tensors(free_tensors, "blk\\.[0-9]+\\.ffn_up_exps\\.weight");
 
-        // K-quants
-        case LLAMA_FTYPE_MOSTLY_Q2_K_S:
-        case LLAMA_FTYPE_MOSTLY_Q2_K:    return GGML_TYPE_Q2_K;
-        case LLAMA_FTYPE_MOSTLY_IQ3_XS:  return GGML_TYPE_IQ3_S;
-        case LLAMA_FTYPE_MOSTLY_Q3_K_S:
-        case LLAMA_FTYPE_MOSTLY_Q3_K_M:
-        case LLAMA_FTYPE_MOSTLY_Q3_K_L:  return GGML_TYPE_Q3_K;
-        case LLAMA_FTYPE_MOSTLY_Q4_K_S:
-        case LLAMA_FTYPE_MOSTLY_Q4_K_M:  return GGML_TYPE_Q4_K;
-        case LLAMA_FTYPE_MOSTLY_Q5_K_S:
-        case LLAMA_FTYPE_MOSTLY_Q5_K_M:  return GGML_TYPE_Q5_K;
-        case LLAMA_FTYPE_MOSTLY_Q6_K:    return GGML_TYPE_Q6_K;
-        // Ternary quants
-        case LLAMA_FTYPE_MOSTLY_TQ1_0:   return GGML_TYPE_TQ1_0;
-        case LLAMA_FTYPE_MOSTLY_TQ2_0:   return GGML_TYPE_TQ2_0;
-        // Lattice and Non-linear quants
-        case LLAMA_FTYPE_MOSTLY_IQ2_XXS: return GGML_TYPE_IQ2_XXS;
-        case LLAMA_FTYPE_MOSTLY_IQ2_XS:  return GGML_TYPE_IQ2_XS;
-        case LLAMA_FTYPE_MOSTLY_IQ2_S:   return GGML_TYPE_IQ2_XS;
-        case LLAMA_FTYPE_MOSTLY_IQ2_M:   return GGML_TYPE_IQ2_S;
-        case LLAMA_FTYPE_MOSTLY_IQ3_XXS: return GGML_TYPE_IQ3_XXS;
-        case LLAMA_FTYPE_MOSTLY_IQ1_S:   return GGML_TYPE_IQ1_S;
-        case LLAMA_FTYPE_MOSTLY_IQ1_M:   return GGML_TYPE_IQ1_M;
-        case LLAMA_FTYPE_MOSTLY_IQ4_NL:  return GGML_TYPE_IQ4_NL;
-        case LLAMA_FTYPE_MOSTLY_IQ4_XS:  return GGML_TYPE_IQ4_XS;
-        case LLAMA_FTYPE_MOSTLY_IQ3_S:
-        case LLAMA_FTYPE_MOSTLY_IQ3_M:   return GGML_TYPE_IQ3_S;
-
-        default: return GGML_TYPE_COUNT;
-    }
-}
-
-static void init_quantize_state_counters(quantize_state_impl & qs, std::vector<tensor_metadata> & metadata) {
-    for (auto & tm : metadata) {
-        tm.category = tensor_get_category(tm.name);
-        if (category_is_attn_v(tm.category)) { ++qs.n_attention_wv; }
-        if (tm.category == TENSOR_CATEGORY_OUTPUT) { qs.has_tied_embeddings = false; }
+    const double sibling_bpw = std::max(mean_bpw(gate), mean_bpw(up));
+    if (role.empty() || sibling_bpw <= 0.0 || mean_bpw(role) <= sibling_bpw) {
+        return;
     }
 
-    qs.n_ffn_down = qs.n_ffn_gate = qs.n_ffn_up = (int)qs.model.hparams.n_layer_all;
+    const auto above = [&](const bpw_candidate & c) {
+        return (double) c.bpw > sibling_bpw;
+    };
+    const auto is_role = [&](size_t i) {
+        return std::binary_search(role.begin(), role.end(), i);
+    };
+    if (std::none_of(role.begin(), role.end(), [&](size_t i) { return above(free_tensors[i].chosen()); })) {
+        return;
+    }
+
+    pin_and_reallocate(*this, budget, [&](size_t i, bpw_tensor & tn) {
+        if (std::binary_search(gate.begin(), gate.end(), i) || std::binary_search(up.begin(), up.end(), i)) {
+            return true;
+        }
+        if (!is_role(i)) {
+            return false;
+        }
+        auto & cs = tn.candidates;
+
+        if (!above(tn.chosen())) {
+            const ggml_type chosen = tn.chosen().type;
+            std::vector<bpw_candidate> kept;
+            std::copy_if(cs.begin(), cs.end(), std::back_inserter(kept), [&](const bpw_candidate & c) { return !above(c); });
+            for (size_t j = 0; j < kept.size(); ++j) {
+                if (kept[j].type == chosen) {
+                    tn.choice = (int) j;
+                    cs.swap(kept);
+                    break;
+                }
+            }
+            return false;
+        }
+
+        int best = -1;
+        for (int j = 0; j < (int) cs.size(); ++j) {
+            if (!above(cs[j]) && (best == -1 || cs[j].bpw > cs[best].bpw)) {
+                best = j;
+            }
+        }
+        if (best == -1) {
+            return false;
+        }
+        tn.choice = best;
+        return true;
+    });
 }
 
-// main quantization driver
+std::unordered_map<std::string, ggml_type> bpw_search::mix() const {
+    std::unordered_map<std::string, std::pair<const bpw_tensor *, bool>> chosen;
+    for (const auto & tn : free_tensors) {
+        chosen[tn.name()] = { &tn, false };
+    }
+    for (const auto & tn : pinned) {
+        chosen[tn.name()] = { &tn, true };
+    }
+
+    std::unordered_map<std::string, ggml_type> res;
+    LLAMA_LOG_INFO("\t%s: tensor quantization mix:\n", BPW_FUNC);
+    for (const auto * tw : tensors) {
+        const std::string name = ggml_get_name(tw->tensor);
+        const auto it = chosen.find(name);
+        if (it == chosen.end()) {
+            continue;
+        }
+        const auto & [tn, is_pinned] = it->second;
+        const auto & c = tn->chosen();
+
+        LLAMA_LOG_INFO("\t%s: %45s %s\t%8s, \t%1.4f bpw,\terror: %.4f%s\n",
+            BPW_FUNC, name.c_str(), tn->boost > 1.0f ? "\xe2\xac\x86\xef\xb8\x8e" : "-",
+            ggml_type_name(c.type), c.bpw, c.error, is_pinned ? " (pinned)" : "");
+
+        res[name] = c.type;
+    }
+    return res;
+}
+
+std::unordered_map<std::string, ggml_type> bpw_search::run() {
+    if (qs.has_ignored_types && std::all_of(std::begin(bpw_types), std::end(bpw_types), [&](ggml_type t) { return qs.ignored_types[t]; })) {
+        throw std::runtime_error(format("%s: --target-exclude bars every quant type in the selection pool\n", BPW_FUNC));
+    }
+
+    init_model_id();
+    init_checkpoint_file();
+    if (params->state_file && !checkpoint_file.empty()) {
+        load_checkpoint();
+    }
+    init_cnif();
+
+    std::vector<bpw_tensor> all = measure_all();
+
+    if (interrupted) {
+        // what a checkpoint knew of the tensors that were not reached is kept
+        std::unordered_set<std::string> reached;
+        for (const auto & tn : all) {
+            reached.insert(tn.name());
+        }
+        for (const auto * tw : tensors) {
+            const auto it = checkpoint.find(ggml_get_name(tw->tensor));
+            if (it != checkpoint.end() && !reached.count(it->first)) {
+                all.push_back(it->second);
+                all.back().w = tw;
+            }
+        }
+
+        if (!params->state_file) {
+            LLAMA_LOG_INFO("\n\t%s: interrupted\n", BPW_FUNC);
+        } else if (qs.has_ignored_types) {
+            LLAMA_LOG_WARN("\n\t%s: interrupted; state checkpoint is not written while --target-exclude is active\n", BPW_FUNC);
+        } else {
+            LLAMA_LOG_INFO("\n\t%s: interrupted, saving progress for %zu tensors to %s\n", BPW_FUNC, all.size(), checkpoint_file.c_str());
+            save_checkpoint(all);
+        }
+        throw std::runtime_error("interrupted");
+    }
+
+    if (params->state_file) {
+        if (qs.has_ignored_types) {
+            LLAMA_LOG_WARN("\t%s: state checkpoint cannot be saved while --target-exclude is active\n", BPW_FUNC);
+        } else {
+            save_checkpoint(all);
+        }
+    }
+
+    if (all.empty()) {
+        return {};
+    }
+
+    size_t n_elements = 0;
+    size_t fixed_bytes = 0; // of everything the search does not size: tensors that are not quantized, pinned ones, metadata
+    for (const auto * tw : tensors) {
+        n_elements += (size_t) ggml_nelements(tw->tensor);
+        if (!can_quantize(tw->tensor)) {
+            fixed_bytes += ggml_nbytes(tw->tensor);
+        }
+    }
+
+    size_t pinned_bytes = 0, pinned_min_bytes = 0, pinned_elements = 0;
+    size_t min_total = 0, max_total = 0, free_elements = 0;
+    for (auto & tn : all) {
+        if (is_locked(tn.name())) {
+            tn.choice = tn.candidate_of(tensor_type_fallback(qs, tn.w->tensor, locked->at(tn.name())));
+            pinned_bytes     += tn.chosen().bytes;
+            pinned_min_bytes += tn.candidates.front().bytes;
+            pinned_elements  += tn.n_elements;
+            pinned.push_back(std::move(tn));
+        } else {
+            min_total     += tn.candidates.front().bytes;
+            max_total     += tn.candidates.back().bytes;
+            free_elements += tn.n_elements;
+            free_tensors.push_back(std::move(tn));
+        }
+    }
+    fixed_bytes += pinned_bytes;
+
+    const bool by_size = params->target_size != -1;
+    size_t total_budget;
+    if (by_size) {
+        fixed_bytes += gguf_get_meta_size(ml.metadata);
+        total_budget = (size_t) params->target_size;
+    } else {
+        total_budget = std::llround(params->target_bpw * (double) n_elements / 8.0);
+    }
+
+    const size_t min_bytes          = fixed_bytes + min_total;
+    const size_t unpinned_min_bytes = min_bytes - pinned_bytes + pinned_min_bytes;
+    const bool   clamped            = total_budget < min_bytes;
+
+    const auto size_str = [&](size_t bytes) {
+        return by_size ? format("%zu bytes", bytes) : format("%.4f bpw", (double) bytes * 8.0 / n_elements);
+    };
+    const std::string requested = by_size ? format("file size %zu", total_budget) : format("bpw %.4f", params->target_bpw);
+
+    size_t budget = min_total; // for the free tensors
+    if (!clamped) {
+        budget = total_budget - fixed_bytes;
+        if (!pinned.empty() && budget > max_total) {
+            LLAMA_LOG_WARN("\t%s: target %s is not reachable with the pinned tensors (maximum ~%s); clamping to maximum\n",
+                BPW_FUNC, requested.c_str(), size_str(fixed_bytes + max_total).c_str());
+        }
+    } else if (total_budget >= unpinned_min_bytes) {
+        throw std::runtime_error(format("%s: target %s is not reachable with the pinned tensors (minimum ~%s)",
+            BPW_FUNC, requested.c_str(), size_str(min_bytes).c_str()));
+    } else {
+        const std::string with_pins = pinned.empty() ? "" : format(" (~%s with the pinned tensors)", size_str(min_bytes).c_str());
+        LLAMA_LOG_WARN("\t%s: requested %s is smaller than minimum possible model size (~%s); clamping to minimum%s\n",
+            BPW_FUNC, requested.c_str(), size_str(unpinned_min_bytes).c_str(), with_pins.c_str());
+    }
+
+    if (!pinned.empty() && !free_tensors.empty()) {
+        const size_t all_elements = pinned_elements + free_elements;
+        const double shared_bpw   = std::max(0.0, 8.0 * ((double) total_budget - (double) (fixed_bytes - pinned_bytes)) / (double) all_elements);
+        const double rest_bpw     = 8.0 * (double) std::min(budget, max_total) / (double) free_elements;
+        LLAMA_LOG_INFO("\t%s: pinning %zu tensors (%.2f%% of weights) leaves %.4f bpw available for the rest\n",
+            BPW_FUNC, pinned.size(), 100.0 * pinned_elements / all_elements, rest_bpw);
+
+        if (!clamped && rest_bpw < BPW_BOOST_TAPER && shared_bpw >= BPW_BOOST_TAPER) {
+            LLAMA_LOG_WARN("\t%s: remaining bpw is below the %.1f safety limit; model's quality may be severely compromised\n", BPW_FUNC, BPW_BOOST_TAPER);
+        }
+    }
+
+    if (budget <= min_total || budget >= max_total) {
+        for (auto & tn : free_tensors) {
+            tn.choice = budget <= min_total ? 0 : (int) tn.candidates.size() - 1;
+        }
+        return mix();
+    }
+
+    const double global_bpw = 8.0 * (double) budget / (double) free_elements;
+    const bool   tapered    = global_bpw < BPW_BOOST_TAPER;
+    for (auto & tn : free_tensors) {
+        const std::string name = tn.name();
+        if (name.find("ffn_down.weight") != std::string::npos) {
+            if (!tapered) {
+                tn.boost = 6.0f;
+            } else {
+                for (auto & c : tn.candidates) {
+                    c.error *= 1.0 + std::pow(2.0, 3.0 - c.bpw);
+                }
+            }
+        } else if (name == "output.weight") {
+            tn.boost = 3.0f;
+        } else if (name.find("attn_v") != std::string::npos) {
+            tn.boost = 1.25f;
+        } else if (qs.has_tied_embeddings && name == "token_embd.weight" && !tapered) {
+            // less for an embedding matrix that holds more than a tenth of the weights
+            const double share = (double) tn.n_elements / (double) free_elements;
+            tn.boost = share <= 0.10 ? 2.5f : (float) std::max(1.25, 2.5 * (1.0 - 3.0 * (share - 0.10)));
+        }
+    }
+
+    auction(budget);
+
+    if (tapered) {
+        cap_expert_ffn_down(budget);
+    } else {
+        cap_dense_ffn_down(budget);
+    }
+
+    return mix();
+}
+
+static std::unordered_map<std::string, ggml_type> target_bpw_type(
+        llama_model_loader & ml,
+        quantize_state_impl & qs,
+        const std::vector<weight_ptr> & tensors,
+        const std::map<int, std::string> & mapped,
+        const side_data * values_data,
+        const side_data * activations_data,
+        const side_data * statistics_data,
+        const std::vector<std::string> * stats_schema,
+        const std::unordered_map<std::string, ggml_type> * locked_tensors,
+        int nthread) {
+    bpw_search search{ ml, qs, tensors, mapped, values_data, activations_data, statistics_data, stats_schema, locked_tensors, nthread };
+    return search.run();
+}
+
+static bool tensor_requires_imatrix(const char * tensor_name, ggml_type dst_type, llama_ftype ftype) {
+    if (tensor_name_match_token_embd(tensor_name) || tensor_name_match_output_weight(tensor_name)) {
+        return false;
+    }
+    // of the K-quants only the Q2_K tensors of a Q2_K_S file need one
+    return is_in(dst_type, { GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ1_S })
+        || (dst_type == GGML_TYPE_Q2_K && ftype == FT(Q2_K_S));
+}
+
+ggml_type llama_ftype_get_default_type(llama_ftype ftype) {
+    static const std::pair<llama_ftype, ggml_type> defaults[] = {
+        { LLAMA_FTYPE_ALL_F32, GGML_TYPE_F32   },
+        { FT(F16),       GGML_TYPE_F16     },
+        { FT(BF16),      GGML_TYPE_BF16    },
+        { FT(Q1_0),      GGML_TYPE_Q1_0    },
+        { FT(Q2_0),      GGML_TYPE_Q2_0    },
+        { FT(Q4_0),      GGML_TYPE_Q4_0    },
+        { FT(Q4_1),      GGML_TYPE_Q4_1    },
+        { FT(Q5_0),      GGML_TYPE_Q5_0    },
+        { FT(Q5_1),      GGML_TYPE_Q5_1    },
+        { FT(Q8_0),      GGML_TYPE_Q8_0    },
+        { FT(MXFP4_MOE), GGML_TYPE_MXFP4   },
+        { FT(Q2_K_S),    GGML_TYPE_Q2_K    },
+        { FT(Q2_K),      GGML_TYPE_Q2_K    },
+        { FT(Q3_K_S),    GGML_TYPE_Q3_K    },
+        { FT(Q3_K_M),    GGML_TYPE_Q3_K    },
+        { FT(Q3_K_L),    GGML_TYPE_Q3_K    },
+        { FT(Q4_K_S),    GGML_TYPE_Q4_K    },
+        { FT(Q4_K_M),    GGML_TYPE_Q4_K    },
+        { FT(Q5_K_S),    GGML_TYPE_Q5_K    },
+        { FT(Q5_K_M),    GGML_TYPE_Q5_K    },
+        { FT(Q6_K),      GGML_TYPE_Q6_K    },
+        { FT(TQ1_0),     GGML_TYPE_TQ1_0   },
+        { FT(TQ2_0),     GGML_TYPE_TQ2_0   },
+        { FT(IQ1_S),     GGML_TYPE_IQ1_S   },
+        { FT(IQ1_M),     GGML_TYPE_IQ1_M   },
+        { FT(IQ2_XXS),   GGML_TYPE_IQ2_XXS },
+        { FT(IQ2_XS),    GGML_TYPE_IQ2_XS  },
+        { FT(IQ2_S),     GGML_TYPE_IQ2_XS  },
+        { FT(IQ2_M),     GGML_TYPE_IQ2_S   },
+        { FT(IQ3_XXS),   GGML_TYPE_IQ3_XXS },
+        { FT(IQ3_XS),    GGML_TYPE_IQ3_S   },
+        { FT(IQ3_S),     GGML_TYPE_IQ3_S   },
+        { FT(IQ3_M),     GGML_TYPE_IQ3_S   },
+        { FT(IQ4_NL),    GGML_TYPE_IQ4_NL  },
+        { FT(IQ4_XS),    GGML_TYPE_IQ4_XS  },
+    };
+    for (const auto & [file_type, tensor_type] : defaults) {
+        if (file_type == ftype) {
+            return tensor_type;
+        }
+    }
+    return GGML_TYPE_COUNT;
+}
+
 static void llama_model_quantize_impl(const std::string & fname_inp, const std::string & fname_out, const llama_model_quantize_params * params) {
     llama_ftype ftype = params->ftype;
-    int nthread = params->nthread;
-    if (nthread <= 0) { nthread = (int)std::thread::hardware_concurrency(); }
+    const int nthread = params->nthread > 0 ? params->nthread : (int) std::thread::hardware_concurrency();
 
     const ggml_type default_type = llama_ftype_get_default_type(ftype);
-    if (default_type == GGML_TYPE_COUNT) { throw std::runtime_error(format("invalid output file type %d\n", ftype)); }
+    if (default_type == GGML_TYPE_COUNT) {
+        throw std::runtime_error(format("invalid output file type %d\n", ftype));
+    }
 
-    // mmap consistently increases speed on Linux, and also increases speed on Windows with
-    // hot cache. It may cause a slowdown on macOS, possibly related to free memory.
+    // mmap is faster on Linux and, with a hot cache, on Windows; on macOS it may be slower
 #if defined(__linux__) || defined(_WIN32)
     constexpr llama_load_mode load_mode = LLAMA_LOAD_MODE_MMAP;
 #else
     constexpr llama_load_mode load_mode = LLAMA_LOAD_MODE_NONE;
 #endif
 
-    const llama_model_kv_override * kv_overrides = params->kv_overrides;
-    std::vector<std::string> splits = {};
-    llama_model_loader ml(/*metadata*/ nullptr, /*set_tensor_data*/ nullptr, /*set_tensor_data_ud*/ nullptr,
-        fname_inp, splits, /*file*/ nullptr, /*load_mode*/ load_mode, /*check_tensors*/ true, /*no_alloc*/ false, /*load_mtp*/ true, kv_overrides, nullptr);
-    ml.init_mappings(false); // no prefetching
+    std::vector<std::string> splits;
+    llama_model_loader ml(nullptr, nullptr, nullptr, fname_inp, splits, nullptr, load_mode,
+        /*check_tensors*/ true, /*no_alloc*/ false, /*load_mtp*/ true, params->kv_overrides, nullptr);
+    ml.init_mappings(false);
 
-    auto mparams = llama_model_default_params();
-    std::unique_ptr<llama_model> model_ptr(llama_model_create(ml, mparams));
-
-    auto * model = dynamic_cast<llama_model_base *>(model_ptr.get());
-    if (model == nullptr) {
-        GGML_ABORT("fatal error: model does not implement llama_model_base");
-    }
-
+    std::unique_ptr<llama_model> model(llama_model_create(ml, llama_model_default_params()));
     model->load_hparams(ml);
-    model->load_stats  (ml);
+    model->load_stats(ml);
 
     quantize_state_impl qs(*model, params);
 
-    if (params->only_copy) { ftype = ml.ftype; }
-    const std::unordered_map<std::string, std::vector<float>> * values_data = nullptr;
-    const std::unordered_map<std::string, std::vector<float>> * activations_data = nullptr;
-    const std::unordered_map<std::string, std::vector<float>> * statistics_data = nullptr;
-    std::unordered_map<std::string, std::vector<float>> vdata;
-    std::unordered_map<std::string, std::vector<float>> adata;
-    std::unordered_map<std::string, std::vector<float>> sdata;
-    const std::vector<std::string> * stats_schema = nullptr;
-    std::vector<std::string> sschema;
-    if (params->imatrix) {
-        for (const llama_model_imatrix_data * i = params->imatrix; i->name != nullptr; i++) {
-            vdata.emplace(i->name, std::vector<float>(i->data, i->data + i->size));
-        }
+    if (params->only_copy) {
+        ftype = ml.ftype;
+    }
 
-        values_data = & vdata;
-        if (values_data) {
-            LLAMA_LOG_INFO("%s: have importance matrix data with %d entries", __func__, (int)values_data->size());
-            qs.has_imatrix = true;
-            // check imatrix for nans or infs
-            for (const auto & kv : * values_data) {
-                for (float f : kv.second) {
-                    if (!std::isfinite(f)) { throw std::runtime_error(format("imatrix contains non-finite value %f\n", f)); }
+    side_data vdata, adata, sdata;
+    std::vector<std::string> schema;
+    const side_data * values_data      = nullptr;
+    const side_data * activations_data = nullptr;
+    const side_data * statistics_data  = nullptr;
+    const std::vector<std::string> * stats_schema = nullptr;
+
+    const auto copy_side_data = [](const llama_model_imatrix_data * src, side_data & dst) {
+        for (; src->name != nullptr; src++) {
+            dst.emplace(src->name, std::vector<float>(src->data, src->data + src->size));
+        }
+        return &dst;
+    };
+    const auto find_non_finite = [](const side_data & data) -> const float * {
+        for (const auto & kv : data) {
+            for (const float & f : kv.second) {
+                if (!std::isfinite(f)) {
+                    return &f;
                 }
             }
+        }
+        return nullptr;
+    };
+
+    if (params->imatrix) {
+        values_data = copy_side_data(params->imatrix, vdata);
+        LLAMA_LOG_INFO("%s: have importance matrix data with %d entries", __func__, (int) vdata.size());
+        qs.has_imatrix = true;
+        if (const float * f = find_non_finite(vdata)) {
+            throw std::runtime_error(format("imatrix contains non-finite value %f\n", *f));
         }
     }
     if (params->activations) {
-        for (const llama_model_imatrix_data * a = params->activations; a->name != nullptr; a++) {
-            adata.emplace(a->name, std::vector<float>(a->data, a->data + a->size));
-        }
-
-        activations_data = & adata;
-        if (activations_data) {
-            LLAMA_LOG_INFO(" - %d activations", (int)activations_data->size());
-            qs.has_activations = true;
-            // check activations for nans or infs
-            for (const auto & kv : * activations_data) {
-                for (float f : kv.second) {
-                    if (!std::isfinite(f)) { throw std::runtime_error(format("activations contain non-finite value %f\n", f)); }
-                }
-            }
+        activations_data = copy_side_data(params->activations, adata);
+        LLAMA_LOG_INFO(" - %d activations", (int) adata.size());
+        if (const float * f = find_non_finite(adata)) {
+            throw std::runtime_error(format("activations contain non-finite value %f\n", *f));
         }
     }
     if (params->statistics) {
-        for (const llama_model_imatrix_data * s = params->statistics; s->name != nullptr; s++) {
-            sdata.emplace(s->name, std::vector<float>(s->data, s->data + s->size));
-        }
+        statistics_data = copy_side_data(params->statistics, sdata);
         if (params->stats_schema) {
-            for (const char * const * s = params->stats_schema; * s != nullptr; s++) { sschema.emplace_back(* s); }
-            stats_schema = & sschema;
+            for (const char * const * s = params->stats_schema; *s != nullptr; s++) {
+                schema.emplace_back(*s);
+            }
+            stats_schema = &schema;
         }
-
-        statistics_data = & sdata;
-        if (statistics_data) { LLAMA_LOG_INFO(" and %d statistics", (int)statistics_data->size());
-        }
+        LLAMA_LOG_INFO(" and %d statistics", (int) sdata.size());
     }
     LLAMA_LOG_INFO("\n");
 
-    const size_t align = GGUF_DEFAULT_ALIGNMENT;
-    gguf_context_ptr ctx_out { gguf_init_empty() };
+    const auto kv = [&ml](llm_kv key) {
+        return ml.llm_kv(key);
+    };
 
-    std::vector<int> prune_list = {};
-    if (params->prune_layers) {
-        for (const int32_t * p = params->prune_layers; * p != -1; p++) { prune_list.push_back(* p); }
+    gguf_context_ptr ctx_out { gguf_init_empty() };
+    gguf_set_kv     (ctx_out.get(), ml.metadata);
+    gguf_set_val_u32(ctx_out.get(), kv(LLM_KV_GENERAL_QUANTIZATION_VERSION).c_str(), GGML_QNT_VERSION);
+    gguf_set_val_u32(ctx_out.get(), kv(LLM_KV_GENERAL_FILE_TYPE).c_str(), ftype);
+    for (const llm_kv key : { LLM_KV_SPLIT_NO, LLM_KV_SPLIT_COUNT, LLM_KV_SPLIT_TENSORS_COUNT }) {
+        gguf_remove_key(ctx_out.get(), kv(key).c_str());
     }
 
-    // copy the KV pairs from the input file
-    gguf_set_kv     (ctx_out.get(), ml.metadata);
-    gguf_set_val_u32(ctx_out.get(), ml.llm_kv(LLM_KV_GENERAL_QUANTIZATION_VERSION).c_str(), GGML_QNT_VERSION);
-    gguf_set_val_u32(ctx_out.get(), ml.llm_kv(LLM_KV_GENERAL_FILE_TYPE).c_str(), ftype);
-
-    // Remove split metadata
-    gguf_remove_key(ctx_out.get(), ml.llm_kv(LLM_KV_SPLIT_NO).c_str());
-    gguf_remove_key(ctx_out.get(), ml.llm_kv(LLM_KV_SPLIT_COUNT).c_str());
-    gguf_remove_key(ctx_out.get(), ml.llm_kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str());
-
-    if (params->kv_overrides) {
-        for (const llama_model_kv_override * kvo = params->kv_overrides; kvo->key[0] != 0; ++kvo) {
-            if (kvo->tag == LLAMA_KV_OVERRIDE_TYPE_FLOAT) {
-                gguf_set_val_f32(ctx_out.get(), kvo->key, kvo->val_f64);
-            } else if (kvo->tag == LLAMA_KV_OVERRIDE_TYPE_INT) {
-                // Setting type to UINT32. See https://github.com/ggml-org/llama.cpp/pull/14182 for context
-                gguf_set_val_u32(ctx_out.get(), kvo->key, (uint32_t)std::abs(kvo->val_i64));
-            } else if (kvo->tag == LLAMA_KV_OVERRIDE_TYPE_BOOL) {
-                gguf_set_val_bool(ctx_out.get(), kvo->key, kvo->val_bool);
-            } else if (kvo->tag == LLAMA_KV_OVERRIDE_TYPE_STR) {
-                gguf_set_val_str(ctx_out.get(), kvo->key, kvo->val_str);
-            } else {
-                LLAMA_LOG_WARN("%s: unknown KV override type for key %s\n", __func__, kvo->key);
-            }
+    for (const llama_model_kv_override * o = params->kv_overrides; o && o->key[0] != 0; ++o) {
+        switch (o->tag) {
+            case LLAMA_KV_OVERRIDE_TYPE_FLOAT:
+                gguf_set_val_f32(ctx_out.get(), o->key, o->val_f64);
+                break;
+            case LLAMA_KV_OVERRIDE_TYPE_INT:
+                // written as UINT32, see https://github.com/ggml-org/llama.cpp/pull/14182
+                gguf_set_val_u32(ctx_out.get(), o->key, (uint32_t) std::abs(o->val_i64));
+                break;
+            case LLAMA_KV_OVERRIDE_TYPE_BOOL:
+                gguf_set_val_bool(ctx_out.get(), o->key, o->val_bool);
+                break;
+            case LLAMA_KV_OVERRIDE_TYPE_STR:
+                gguf_set_val_str(ctx_out.get(), o->key, o->val_str);
+                break;
+            default:
+                LLAMA_LOG_WARN("%s: unknown KV override type for key %s\n", __func__, o->key);
         }
     }
 
-    // first layer without its own kv cache
+    // the first layer that has no kv cache of its own, or -1
     int n_unused_kv_from = -1;
     {
-        uint32_t n_block = 0;
+        uint32_t n_block  = 0;
         uint32_t n_shared = 0;
         ml.get_key(LLM_KV_BLOCK_COUNT, n_block, false);
         ml.get_key(LLM_KV_ATTENTION_SHARED_KV_LAYERS, n_shared, false);
-        if (n_shared > 0 && n_shared <= n_block) { n_unused_kv_from = (int)(n_block - n_shared); }
+        if (n_shared > 0 && n_shared <= n_block) {
+            n_unused_kv_from = (int) (n_block - n_shared);
+        }
+    }
+
+    std::vector<int> prune_list;
+    for (const int32_t * p = params->prune_layers; p && *p != -1; p++) {
+        prune_list.push_back(*p);
     }
 
     std::map<int, std::string> mapped;
     int blk_id = 0;
-
-    // make a list of weights
-    std::vector<const llama_model_loader::llama_tensor_weight *> tensors;
+    std::vector<weight_ptr> tensors;
     std::unordered_set<std::string> unused_kv_tensors;
-    tensors.reserve(ml.weights_map.size());
-    for (const auto & it : ml.weights_map) {
-        const std::string remapped_name(remap_layer(it.first, prune_list, mapped, blk_id));
+    for (const auto & [name, weight] : ml.weights_map) {
+        const std::string remapped_name = remap_layer(name, prune_list, mapped, blk_id);
         if (remapped_name.empty()) {
-            LLAMA_LOG_DEBUG("%s: pruning tensor %s\n", __func__, it.first.c_str());
+            LLAMA_LOG_DEBUG("%s: pruning tensor %s\n", __func__, name.c_str());
             continue;
         }
-        if (remapped_name != it.first) {
-            ggml_set_name(it.second.tensor, remapped_name.c_str());
-            LLAMA_LOG_DEBUG("%s: tensor %s remapped to %s\n", __func__, it.first.c_str(), ggml_get_name(it.second.tensor));
+        if (remapped_name != name) {
+            ggml_set_name(weight.tensor, remapped_name.c_str());
+            LLAMA_LOG_DEBUG("%s: tensor %s remapped to %s\n", __func__, name.c_str(), ggml_get_name(weight.tensor));
         }
-        if (tensor_name_match_unused_kv(it.first, n_unused_kv_from)) { unused_kv_tensors.insert(remapped_name); }
-
-        tensors.push_back(&it.second);
+        if (tensor_name_match_unused_kv(name, n_unused_kv_from)) {
+            unused_kv_tensors.insert(remapped_name);
+        }
+        tensors.push_back(&weight);
     }
 
-    if (!prune_list.empty()) { gguf_set_val_u32(ctx_out.get(), ml.llm_kv(LLM_KV_BLOCK_COUNT).c_str(), blk_id); }
-
-    // keep_split requires that the weights are sorted by split index
-    if (params->keep_split) {
-        std::sort(tensors.begin(), tensors.end(), [](const llama_model_loader::llama_tensor_weight * a, const llama_model_loader::llama_tensor_weight * b) {
-            if (a->idx == b->idx) { return a->offs < b->offs; }
-            return a->idx < b->idx;
-        });
+    if (!prune_list.empty()) {
+        gguf_set_val_u32(ctx_out.get(), kv(LLM_KV_BLOCK_COUNT).c_str(), blk_id);
     }
 
-    // compute tensor metadata once and cache it
-    std::vector<tensor_metadata> metadata(tensors.size());
-    for (size_t i = 0; i < tensors.size(); ++i) { metadata[i].name = ggml_get_name(tensors[i]->tensor); }
-
-    // initialize quantization state counters and metadata categories
-    init_quantize_state_counters(qs, metadata);
-
-    int idx = 0;
+    // one output file for each split of the input, whose indices are taken to be continuous
     uint16_t n_split = 1;
-
-    // Assume split index is continuous
     if (params->keep_split) {
-        for (const auto * it : tensors) { n_split = std::max((uint16_t)(it->idx + 1), n_split); }
+        std::sort(tensors.begin(), tensors.end(), [](weight_ptr a, weight_ptr b) {
+            return a->idx != b->idx ? a->idx < b->idx : a->offs < b->offs;
+        });
+        for (const auto * w : tensors) {
+            n_split = std::max<uint16_t>(w->idx + 1, n_split);
+        }
     }
+
+    std::vector<tensor_metadata> metadata(tensors.size());
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        metadata[i].name = ggml_get_name(tensors[i]->tensor);
+    }
+    qs.count_roles(metadata);
 
     std::vector<gguf_context_ptr> ctx_outs(n_split);
     ctx_outs[0] = std::move(ctx_out);
 
-    // flag for --dry-run
-    bool will_require_imatrix = false;
+    bool will_require_imatrix = false; // only told at the end of a dry run
 
-    // preliminary iteration over all weights
     for (size_t i = 0; i < tensors.size(); ++i) {
-        const auto * it = tensors[i];
-        const struct ggml_tensor * tensor = it->tensor;
+        const ggml_tensor * tensor = tensors[i]->tensor;
+        tensor_metadata & tm = metadata[i];
 
-        uint16_t i_split = params->keep_split ? it->idx : 0;
-        if (!ctx_outs[i_split]) { ctx_outs[i_split].reset(gguf_init_empty()); }
-        gguf_add_tensor(ctx_outs[i_split].get(), tensor);
+        auto & ctx = ctx_outs[params->keep_split ? tensors[i]->idx : 0];
+        if (!ctx) {
+            ctx.reset(gguf_init_empty());
+        }
+        gguf_add_tensor(ctx.get(), tensor);
 
-        metadata[i].allows_quantization = tensor_allows_quantization(params, model->arch, tensor);
+        tm.allows_quantization = tensor_allows_quantization(params, model->arch, tensor);
+        tm.target_type         = llama_tensor_get_type(qs, params->ftype, tensor, default_type, tm);
 
-        if (metadata[i].allows_quantization) { metadata[i].target_type = llama_tensor_get_type(qs, params, tensor, default_type, metadata[i]); }
-        else { metadata[i].target_type = tensor->type; }
-
-        if (metadata[i].allows_quantization && unused_kv_tensors.count(metadata[i].name)) {
-            metadata[i].target_type = tensor_type_fallback(qs, tensor, GGML_TYPE_Q4_0);
+        if (tm.allows_quantization && unused_kv_tensors.count(tm.name)) {
+            tm.target_type = tensor_type_fallback(qs, tensor, GGML_TYPE_Q4_0);
             LLAMA_LOG_INFO("%s: unused tensor (%s shares an earlier layer's kv cache) - converting to %s\n",
-                __func__, metadata[i].name.c_str(), ggml_type_name(metadata[i].target_type));
+                __func__, tm.name.c_str(), ggml_type_name(tm.target_type));
         }
 
-        if (metadata[i].target_type != tensor->type && ggml_needs_scale(metadata[i].target_type)) {
+        if (tm.target_type != tensor->type && ggml_needs_scale(tm.target_type)) {
             throw std::runtime_error(format("cannot quantize %s to %s: this type needs a weight scale that llama-quantize does not compute",
-                metadata[i].name.c_str(), ggml_type_name(metadata[i].target_type)));
+                tm.name.c_str(), ggml_type_name(tm.target_type)));
         }
 
-        metadata[i].requires_imatrix = tensor_requires_imatrix(tensor->name, metadata[i].target_type, ftype);
+        tm.requires_imatrix = tensor_requires_imatrix(tensor->name, tm.target_type, ftype);
 
-        if (params->imatrix) { metadata[i].remapped_imatrix_name = remap_imatrix(tensor->name, mapped); }
-        else if (metadata[i].allows_quantization && metadata[i].requires_imatrix) {
-            if (params->dry_run) { will_require_imatrix = true; }
-            else {
+        if (params->imatrix) {
+            tm.remapped_imatrix_name = remap_imatrix(tensor->name, mapped);
+        } else if (tm.allows_quantization && tm.requires_imatrix) {
+            if (!params->dry_run) {
                 LLAMA_LOG_ERROR("\n============================================================================\n"
                                 " ERROR: this quantization requires an importance matrix!\n"
                                 "        - offending tensor: %s\n"
                                 "        - target type: %s\n"
                                 "============================================================================\n\n",
-                                metadata[i].name.c_str(), ggml_type_name(metadata[i].target_type));
+                                tm.name.c_str(), ggml_type_name(tm.target_type));
                 throw std::runtime_error("this quantization requires an imatrix!");
+            }
+            will_require_imatrix = true;
+        }
+    }
+
+    if (values_data) {
+        std::vector<std::string> no_imatrix;
+        for (const auto & tm : metadata) {
+            const char * name = tm.name.c_str();
+            if (tm.allows_quantization && !unused_kv_tensors.count(tm.name)
+                    && !tensor_name_match_token_embd(name) && !tensor_name_match_output_weight(name)
+                    && !values_data->count(tm.remapped_imatrix_name)) {
+                no_imatrix.push_back(tm.name);
+            }
+        }
+        if (!no_imatrix.empty()) {
+            LLAMA_LOG_WARN("%s: %zu quantizable tensors have no imatrix data:\n", __func__, no_imatrix.size());
+            for (const auto & name : no_imatrix) {
+                LLAMA_LOG_WARN("%s:     %s\n", __func__, name.c_str());
             }
         }
     }
 
-    // report missing imatrix coverage early
-    if (values_data) {
-        std::vector<std::string> no_imatrix;
-        for (size_t i = 0; i < tensors.size(); ++i) {
-            const char * name = metadata[i].name.c_str();
-            if (!metadata[i].allows_quantization || unused_kv_tensors.count(metadata[i].name)) { continue; }
-            if (tensor_name_match_token_embd(name) || tensor_name_match_output_weight(name)) { continue; }
-            if (!values_data->count(metadata[i].remapped_imatrix_name)) { no_imatrix.push_back(metadata[i].name); }
-        }
-
-        if (!no_imatrix.empty()) {
-            LLAMA_LOG_WARN("%s: %zu quantizable tensors have no imatrix data:\n", __func__, no_imatrix.size());
-            for (const auto & name : no_imatrix) { LLAMA_LOG_WARN("%s:     %s\n", __func__, name.c_str()); }
-        }
-    }
-
-    // Set split info if needed
     if (n_split > 1) {
         for (size_t i = 0; i < ctx_outs.size(); ++i) {
-            gguf_set_val_u16(ctx_outs[i].get(), ml.llm_kv(LLM_KV_SPLIT_NO).c_str(), i);
-            gguf_set_val_u16(ctx_outs[i].get(), ml.llm_kv(LLM_KV_SPLIT_COUNT).c_str(), n_split);
-            gguf_set_val_i32(ctx_outs[i].get(), ml.llm_kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str(), (int32_t)tensors.size());
+            gguf_set_val_u16(ctx_outs[i].get(), kv(LLM_KV_SPLIT_NO).c_str(), i);
+            gguf_set_val_u16(ctx_outs[i].get(), kv(LLM_KV_SPLIT_COUNT).c_str(), n_split);
+            gguf_set_val_i32(ctx_outs[i].get(), kv(LLM_KV_SPLIT_TENSORS_COUNT).c_str(), (int32_t) tensors.size());
         }
     }
 
-    size_t total_size_org = 0;
-    size_t total_size_new = 0;
+    if ((params->target_bpw != -1.0f || params->target_size != -1) && !params->only_copy) {
+        if (!params->imatrix) {
+            throw std::runtime_error(format("--target-bpw/--target-size require an imatrix but none was provided\n"));
+        }
+        if (params->pure) {
+            LLAMA_LOG_WARN("%s: --target-bpw/--target-size specified with --pure, ignoring --pure\n", __func__);
+        }
+        if (params->target_size >= 0) {
+            LLAMA_LOG_INFO("%s: computing tensor quantization mix to achieve file size %.2f MiB\n", __func__, (double) params->target_size / 1024.0 / 1024.0);
+        } else {
+            LLAMA_LOG_INFO("%s: computing tensor quantization mix to achieve %.4f bpw\n", __func__, params->target_bpw);
+        }
 
-    std::vector<std::thread> workers;
-    workers.reserve(nthread);
+        const auto ignored = [&](ggml_type type) {
+            return type < GGML_TYPE_COUNT && qs.ignored_types[type];
+        };
+        if (qs.has_ignored_types) {
+            std::string barred;
+            for (size_t i = 0; i < qs.ignored_types.size(); ++i) {
+                if (qs.ignored_types[i]) {
+                    barred += barred.empty() ? "" : ", ";
+                    barred += ggml_type_name((ggml_type) i);
+                }
+            }
+            LLAMA_LOG_INFO("%s: --target-exclude ignores quant types: %s\n", __func__, barred.c_str());
 
-    std::vector<no_init<uint8_t>> read_data;
-    std::vector<no_init<uint8_t>> work;
-    std::vector<no_init<float>> f32_conv_buf;
+            for (const auto & p : qs.tensor_type_patterns) {
+                if (ignored(p.type)) {
+                    LLAMA_LOG_WARN("%s: --tensor-type pattern '%s' pins type %s which is ignored by --target-exclude, keeping the pinned type\n",
+                        __func__, p.pattern.c_str(), ggml_type_name(p.type));
+                }
+            }
+            const std::pair<const char *, ggml_type> type_flags[] = {
+                { "--token-embedding-type", params->token_embedding_type },
+                { "--output-tensor-type",   params->output_tensor_type   },
+            };
+            for (const auto & [flag, type] : type_flags) {
+                if (ignored(type)) {
+                    LLAMA_LOG_WARN("%s: %s pins type %s which is ignored by --target-exclude, keeping the pinned type\n", __func__, flag, ggml_type_name(type));
+                }
+            }
+        }
+
+        const bool embd_type_given   = params->token_embedding_type < GGML_TYPE_COUNT;
+        const bool output_type_given = params->output_tensor_type < GGML_TYPE_COUNT;
+        std::unordered_map<std::string, ggml_type> locked_tensors;
+        for (const auto & tm : metadata) {
+            if (!tm.allows_quantization) {
+                continue;
+            }
+            ggml_type locked = qs.type_override(tm.name.c_str());
+            if (tm.role == ROLE_TOKEN_EMBD) {
+                if (embd_type_given && (locked == GGML_TYPE_COUNT || tm.name != "per_layer_token_embd.weight")) {
+                    locked = params->token_embedding_type;
+                } else if (locked == GGML_TYPE_COUNT && qs.has_tied_embeddings && output_type_given) {
+                    locked = params->output_tensor_type; // as in llama_tensor_get_type_impl()
+                }
+            } else if (tm.role == ROLE_OUTPUT && output_type_given) {
+                locked = params->output_tensor_type;
+            }
+            if (locked != GGML_TYPE_COUNT) {
+                locked_tensors[tm.name] = locked;
+            }
+        }
+        // no budget for the unused kv tensors
+        for (const auto & tm : metadata) {
+            if (tm.allows_quantization && unused_kv_tensors.count(tm.name)) {
+                locked_tensors[tm.name] = tm.target_type;
+            }
+        }
+
+        const auto bpw_overrides = target_bpw_type(ml, qs, tensors, mapped, values_data, activations_data, statistics_data, stats_schema,
+            locked_tensors.empty() ? nullptr : &locked_tensors, nthread);
+        for (auto & tm : metadata) {
+            if (const auto it = bpw_overrides.find(tm.name); it != bpw_overrides.end()) {
+                tm.target_type      = it->second;
+                tm.requires_imatrix = tensor_requires_imatrix(tm.name.c_str(), tm.target_type, ftype);
+            }
+        }
+    }
 
     const size_t max_buf_size = params->max_buf_size ? params->max_buf_size : LLAMA_QUANT_MAX_BUF_SIZE;
 
-    std::unordered_map<std::string, ggml_type> bpw_overrides = {};
-    if ((params->target_bpw != -1.0f || params->target_size != -1) && !params->only_copy) {
-        if (params->imatrix) {
-            if (params->pure) {
-                LLAMA_LOG_WARN("%s: --target-bpw/--target-size specified with --pure, ignoring --pure\n", __func__);
-            }
-            if (params->target_size >= 0) {
-                LLAMA_LOG_INFO("%s: computing tensor quantization mix to achieve file size %.2f MiB\n", __func__, (double)params->target_size / 1024.0 / 1024.0);
-            } else {
-                LLAMA_LOG_INFO("%s: computing tensor quantization mix to achieve %.4f bpw\n", __func__, params->target_bpw);
-            }
+    std::vector<no_init<uint8_t>> read_data;
+    std::vector<no_init<uint8_t>> work;
+    std::vector<no_init<float>>   f32_conv_buf;
 
-            if (qs.has_ignored_types) {
-                std::string barred;
-                for (size_t i = 0; i < qs.ignored_types.size(); ++i) {
-                    if (qs.ignored_types[i]) {
-                        if (!barred.empty()) { barred += ", "; }
-                        barred += ggml_type_name((ggml_type)i);
-                    }
-                }
-
-                LLAMA_LOG_INFO("%s: --target-exclude ignores quant types: %s\n", __func__, barred.c_str());
-
-                // pinned types have precedence over ignored
-                for (const auto & p : qs.tensor_type_patterns) {
-                    if (p.type < GGML_TYPE_COUNT && qs.ignored_types[p.type]) {
-                        LLAMA_LOG_WARN("%s: --tensor-type pattern '%s' pins type %s which is ignored by --target-exclude, keeping the pinned type\n",
-                            __func__, p.pattern.c_str(), ggml_type_name(p.type));
-                    }
-                }
-
-                const std::pair<const char *, ggml_type> type_flags[] = {
-                    { "--token-embedding-type", params->token_embedding_type },
-                    { "--output-tensor-type",   params->output_tensor_type },
-                };
-                for (const auto & [flag, type] : type_flags) {
-                    if (type < GGML_TYPE_COUNT && qs.ignored_types[type]) {
-                        LLAMA_LOG_WARN("%s: %s pins type %s which is ignored by --target-exclude, keeping the pinned type\n", __func__, flag, ggml_type_name(type));
-                    }
-                }
-            }
-
-            // Build tensor type map from --tensor-type + embedding + output flags
-            std::unordered_map<std::string, ggml_type> locked_tensors;
-            for (size_t i = 0; i < tensors.size(); ++i) {
-                if (!metadata[i].allows_quantization) { continue; }
-                const char * name = ggml_get_name(tensors[i]->tensor);
-                ggml_type locked = tensor_type_override_for(qs, name);
-                if (metadata[i].category == TENSOR_CATEGORY_TOKEN_EMBD) {
-                    const bool named = locked != GGML_TYPE_COUNT && std::strcmp(name, "per_layer_token_embd.weight") == 0;
-                    if (params->token_embedding_type < GGML_TYPE_COUNT && !named) {
-                        locked = params->token_embedding_type;
-                    } else if (locked == GGML_TYPE_COUNT && qs.has_tied_embeddings && params->output_tensor_type < GGML_TYPE_COUNT) {
-                        // tied embeddings take the output type, same as in llama_tensor_get_type_impl
-                        locked = params->output_tensor_type;
-                    }
-                } else if (metadata[i].category == TENSOR_CATEGORY_OUTPUT && params->output_tensor_type < GGML_TYPE_COUNT) {
-                    locked = params->output_tensor_type;
-                }
-
-                if (locked != GGML_TYPE_COUNT) { locked_tensors[name] = locked; }
-            }
-
-            // do not allocate budget to unused kv tensors
-            for (size_t i = 0; i < tensors.size(); ++i) {
-                if (metadata[i].allows_quantization && unused_kv_tensors.count(metadata[i].name)) {
-                    locked_tensors[metadata[i].name] = metadata[i].target_type;
-                }
-            }
-
-            // get quantization type overrides targeting a given bits per weight budget
-            const auto * lt = locked_tensors.empty() ? nullptr : & locked_tensors;
-            bpw_overrides = target_bpw_type(ml, qs, tensors, mapped, values_data, activations_data, statistics_data, stats_schema, lt, nthread);
-            for (size_t i = 0; i < tensors.size(); ++i) {
-                const std::string name = ggml_get_name(tensors[i]->tensor);
-                auto it = bpw_overrides.find(name);
-                if (it != bpw_overrides.end()) {
-                    metadata[i].target_type = it->second;
-                    metadata[i].requires_imatrix = tensor_requires_imatrix(name.c_str(), metadata[i].target_type, ftype);
-                }
-            }
-        } else {
-            throw std::runtime_error(format("--target-bpw/--target-size require an imatrix but none was provided\n"));
-        }
-    }
-
+    // an output file starts with room for its metadata, which is written when the file is closed
     int cur_split = -1;
     std::ofstream fout;
-    auto close_ofstream = [&]() {
-        // Write metadata and close file handler
-        if (fout.is_open()) {
-            fout.seekp(0);
-            std::vector<uint8_t> data(gguf_get_meta_size(ctx_outs[cur_split].get()));
-            gguf_get_meta_data(ctx_outs[cur_split].get(), data.data());
-            fout.write((const char *) data.data(), data.size());
-            fout.close();
+    const auto close_ofstream = [&] {
+        if (!fout.is_open()) {
+            return;
         }
+        std::vector<uint8_t> meta(gguf_get_meta_size(ctx_outs[cur_split].get()));
+        gguf_get_meta_data(ctx_outs[cur_split].get(), meta.data());
+        fout.seekp(0);
+        fout.write((const char *) meta.data(), meta.size());
+        fout.close();
     };
-    auto new_ofstream = [&](int index) {
+    const auto new_ofstream = [&](int index) {
         cur_split = index;
         GGML_ASSERT(ctx_outs[cur_split] && "Find uninitialized gguf_context");
         std::string fname = fname_out;
         if (params->keep_split) {
             std::vector<char> split_path(fname_out.size() + sizeof("-00000-of-00000.gguf"), 0);
             llama_split_path(split_path.data(), split_path.size(), fname_out.c_str(), cur_split, n_split);
-            fname = std::string(split_path.data());
+            fname = split_path.data();
         }
 
         fout = std::ofstream(fname, std::ios::binary);
-        fout.exceptions(std::ofstream::failbit); // fail fast on write errors
-        const size_t meta_size = gguf_get_meta_size(ctx_outs[cur_split].get());
-        // placeholder for the meta data
-        ::zeros(fout, meta_size);
+        fout.exceptions(std::ofstream::failbit); // a failed write throws
+        write_zeros(fout, gguf_get_meta_size(ctx_outs[cur_split].get()));
     };
 
-    // no output file for --dry-run
-    if (!params->dry_run) { new_ofstream(0); }
+    if (!params->dry_run) {
+        new_ofstream(0);
+    }
 
-    // main loop: iterate over all weights
+    size_t total_size_org = 0;
+    size_t total_size_new = 0;
+    const double MiB = 1024.0 * 1024.0;
+
     for (size_t i = 0; i < tensors.size(); ++i) {
-        if (params->abort_callback && params->abort_callback(params->abort_callback_data)) { throw std::runtime_error("interrupted"); }
+        if (params->abort_callback && params->abort_callback(params->abort_callback_data)) {
+            throw std::runtime_error("interrupted");
+        }
         const auto & weight = *tensors[i];
-        const auto & tm = metadata[i];
-        ggml_tensor * tensor = weight.tensor;
+        const auto & tm     = metadata[i];
+        const ggml_tensor * tensor = weight.tensor;
 
-        if (!params->dry_run && (weight.idx != cur_split && params->keep_split)) {
+        if (!params->dry_run && params->keep_split && weight.idx != cur_split) {
             close_ofstream();
             new_ofstream(weight.idx);
         }
 
-        const size_t tensor_size = ggml_nbytes(tensor);
-
-        // read a byte range of the current tensor
-        auto load_range = [&](size_t offs, size_t size) -> const void * {
+        const auto load_range = [&](size_t offs, size_t size) {
             if (!ml.use_mmap && read_data.size() < size) {
                 read_data.resize(size);
             }
@@ -3616,147 +2906,134 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         };
 
         LLAMA_LOG_INFO("[%4d/%4d] %-36s - [%s], type = %6s, ",
-            ++idx, ml.n_tensors, ggml_get_name(tensor), llama_format_tensor_shape(tensor).c_str(), ggml_type_name(tensor->type));
+            (int) i + 1, ml.n_tensors, ggml_get_name(tensor), llama_format_tensor_shape(tensor).c_str(), ggml_type_name(tensor->type));
 
-        const ggml_type cur_type = tensor->type;
-        const ggml_type new_type = tm.target_type;
+        const size_t    tensor_size = ggml_nbytes(tensor);
+        const ggml_type new_type    = tm.target_type;
+        const bool      quantize    = tensor->type != new_type;
+        const int64_t   n_per_row   = tensor->ne[0];
+        const size_t    row_size    = ggml_row_size(tensor->type, n_per_row);
 
-        // If we've decided to quantize to the same type the tensor is already in then there's nothing to do.
-        bool quantize = cur_type != new_type;
-
-        size_t new_size;
+        size_t new_size = tensor_size;
 
         if (params->dry_run) {
-            // the --dry-run option calculates the final quantization size without quantizing
             if (quantize) {
-                new_size = ggml_nrows(tensor) * ggml_row_size(new_type, tensor->ne[0]);
-                LLAMA_LOG_INFO("size = %.2f MiB -> %.2f MiB (%s)\n", tensor_size/1024.0/1024.0, new_size/1024.0/1024.0, ggml_type_name(new_type));
-                if (!will_require_imatrix && tm.requires_imatrix) { will_require_imatrix = true; }
+                new_size = ggml_nrows(tensor) * ggml_row_size(new_type, n_per_row);
+                LLAMA_LOG_INFO("size = %.2f MiB -> %.2f MiB (%s)\n", tensor_size/MiB, new_size/MiB, ggml_type_name(new_type));
+                will_require_imatrix = will_require_imatrix || tm.requires_imatrix;
             } else {
-                new_size = tensor_size;
-                LLAMA_LOG_INFO("size = %.2f MiB\n", new_size/1024.0/1024.0);
+                LLAMA_LOG_INFO("size = %.2f MiB\n", new_size/MiB);
             }
-            total_size_org += tensor_size;
-            total_size_new += new_size;
+        } else if (!quantize) {
+            LLAMA_LOG_INFO("size = %.2f MiB\n", tensor_size/MiB);
+
+            // copied in slabs of whole rows, which load_data_range() can validate
+            const size_t slab_size = std::max(row_size, max_buf_size / row_size * row_size);
+            for (size_t offs = 0; offs < tensor_size; offs += slab_size) {
+                const size_t size = std::min(slab_size, tensor_size - offs);
+                fout.write((const char *) load_range(offs, size), size);
+            }
         } else {
-            // no --dry-run, perform quantization
-            if (!quantize) {
-                new_size = tensor_size;
-                LLAMA_LOG_INFO("size = %.2f MiB\n", tensor_size/1024.0/1024.0);
+            const int tensor_n = (int) tensor->ne[0] * (int) tensor->ne[2] * (int) tensor->ne[3];
 
-                // copy in slabs of whole rows, so that each slab can be validated
-                const size_t row_size   = ggml_row_size(tensor->type, tensor->ne[0]);
-                const size_t slab_size  = std::max<size_t>(row_size, (max_buf_size/row_size)*row_size);
+            const float * imatrix = nullptr;
+            if (values_data) {
+                const auto it = values_data->find(tm.remapped_imatrix_name);
+                if (it == values_data->end()) {
+                    LLAMA_LOG_INFO("\n====== %s: did not find imatrix data for %s\n", __func__, tensor->name);
+                } else if (it->second.size() == (size_t) tensor->ne[0] * tensor->ne[2] * tensor->ne[3]) {
+                    imatrix = it->second.data();
+                } else {
+                    LLAMA_LOG_INFO("\n====== %s: imatrix size %d is different from tensor size %d for %s\n", __func__,
+                        (int) it->second.size(), tensor_n, tensor->name);
 
-                for (size_t offs = 0; offs < tensor_size; offs += slab_size) {
-                    const size_t size = std::min(slab_size, tensor_size - offs);
-                    fout.write((const char *) load_range(offs, size), size);
-                }
-            } else {
-                const float * imatrix = nullptr;
-                if (values_data) {
-                    auto it = values_data->find(tm.remapped_imatrix_name);
-                    if (it == values_data->end()) {
-                        LLAMA_LOG_INFO("\n====== %s: did not find imatrix data for %s\n", __func__, tensor->name);
-                    } else {
-                        if (it->second.size() == (size_t)tensor->ne[0]*tensor->ne[2]*tensor->ne[3]) {
-                            imatrix = it->second.data();
-                        } else {
-                            LLAMA_LOG_INFO("\n====== %s: imatrix size %d is different from tensor size %d for %s\n", __func__,
-                                    (int)it->second.size(), (int)tensor->ne[0] * (int)tensor->ne[2] * (int)tensor->ne[3], tensor->name);
-
-                            // this can happen when quantizing an old mixtral model with split tensors with a new incompatible imatrix
-                            // this is a significant error and it may be good idea to abort the process if this happens,
-                            // since many people will miss the error and not realize that most of the model is being quantized without an imatrix
-                            // tok_embd should be ignored in this case, since it always causes this warning
-                            if (!tensor_name_match_token_embd(tensor->name)) {
-                                throw std::runtime_error(format("imatrix size %d is different from tensor size %d for %s",
-                                    (int)it->second.size(), (int)tensor->ne[0] * (int)tensor->ne[2] * (int)tensor->ne[3], tensor->name));
-                            }
-                        }
+                    // Happens for an old model with split expert tensors and a newer imatrix. Most of the model
+                    // would silently be quantized without imatrix, so this is an error, except for the token
+                    // embeddings, where the sizes never match.
+                    if (!tensor_name_match_token_embd(tensor->name)) {
+                        throw std::runtime_error(format("imatrix size %d is different from tensor size %d for %s",
+                            (int) it->second.size(), tensor_n, tensor->name));
                     }
                 }
-                if (!imatrix && tm.requires_imatrix) {
-                    LLAMA_LOG_ERROR("\n\n============================================================\n");
-                    LLAMA_LOG_ERROR("Missing importance matrix for tensor %s in a very low-bit quantization\n", tensor->name);
-                    LLAMA_LOG_ERROR("The result will be garbage, so bailing out\n");
-                    LLAMA_LOG_ERROR("============================================================\n\n");
-                    throw std::runtime_error(format("Missing importance matrix for tensor %s in a very low-bit quantization", tensor->name));
-                }
-
-                if (ggml_is_quantized(tensor->type) && !params->allow_requantize) {
-                    throw std::runtime_error(format("requantizing from type %s is disabled", ggml_type_name(tensor->type)));
-                }
-
-                LLAMA_LOG_INFO("converting to %7s ", ggml_type_name(new_type));
-                fflush(stdout);
-
-                const int64_t n_per_row = tensor->ne[0];
-                const int64_t nrows_per_expert = tensor->ne[1];
-                const int64_t nrows_total = ggml_nrows(tensor);
-
-                const size_t row_size_src = ggml_row_size(tensor->type, n_per_row);
-                const size_t row_size_dst = ggml_row_size(new_type,     n_per_row);
-
-                // process the rows in slabs, so that the buffers stay below max_buf_size
-                const size_t bytes_per_row = row_size_src + row_size_dst + (tensor->type == GGML_TYPE_F32 ? 0 : n_per_row*sizeof(float));
-                const int64_t nrows_slab = std::max<int64_t>(1, std::min<int64_t>(nrows_total, max_buf_size/bytes_per_row));
-
-                static constexpr int64_t min_chunk_size = 32 * 512;
-                const int64_t chunk_size = (n_per_row >= min_chunk_size ? n_per_row : n_per_row * ((min_chunk_size + n_per_row - 1)/n_per_row));
-
-                // process rows across all experts in one pass to keep all threads busy
-                new_size = 0;
-                for (int64_t ir = 0; ir < nrows_total; ir += nrows_slab) {
-                    const int64_t nrows_cur = std::min(nrows_slab, nrows_total - ir);
-                    const int64_t nelements_cur = nrows_cur * n_per_row;
-
-                    const void * src = load_range(ir*row_size_src, nrows_cur*row_size_src);
-
-                    const float * f32_data;
-                    if (tensor->type == GGML_TYPE_F32) {
-                        f32_data = (const float *) src;
-                    } else {
-                        if (f32_conv_buf.size() < (size_t) nelements_cur) {
-                            f32_conv_buf.resize(nelements_cur);
-                        }
-                        llama_tensor_dequantize_impl(tensor->type, src, (float *) f32_conv_buf.data(), workers, nelements_cur, nthread);
-                        f32_data = (const float *) f32_conv_buf.data();
-                    }
-
-                    if (work.size() < nrows_cur*row_size_dst) {
-                        work.resize(nrows_cur*row_size_dst);
-                    }
-
-                    const int64_t nchunk = (nelements_cur + chunk_size - 1)/chunk_size;
-                    const int64_t nthread_use = nthread > 1 ? std::max((int64_t)1, std::min((int64_t)nthread, nchunk)) : 1;
-
-                    const size_t size_cur = llama_tensor_quantize_impl(new_type, f32_data, work.data(), chunk_size, ir, nrows_cur, nrows_per_expert, n_per_row, imatrix, workers, nthread_use);
-
-                    fout.write((const char *) work.data(), size_cur);
-                    new_size += size_cur;
-                }
-                LLAMA_LOG_INFO("size = %.2f MiB -> %.2f MiB\n", tensor_size/1024.0/1024.0, new_size/1024.0/1024.0);
             }
-            total_size_org += tensor_size;
-            total_size_new += new_size;
+            if (!imatrix && tm.requires_imatrix) {
+                LLAMA_LOG_ERROR("\n\n============================================================\n");
+                LLAMA_LOG_ERROR("Missing importance matrix for tensor %s in a very low-bit quantization\n", tensor->name);
+                LLAMA_LOG_ERROR("The result will be garbage, so bailing out\n");
+                LLAMA_LOG_ERROR("============================================================\n\n");
+                throw std::runtime_error(format("Missing importance matrix for tensor %s in a very low-bit quantization", tensor->name));
+            }
 
-            // update the gguf metadata as we go
-            gguf_set_tensor_type(ctx_outs[cur_split].get(), metadata[i].name.c_str(), new_type);
-            GGML_ASSERT(gguf_get_tensor_size(ctx_outs[cur_split].get(), gguf_find_tensor(ctx_outs[cur_split].get(), metadata[i].name.c_str())) == new_size);
+            if (ggml_is_quantized(tensor->type) && !params->allow_requantize) {
+                throw std::runtime_error(format("requantizing from type %s is disabled", ggml_type_name(tensor->type)));
+            }
 
-            // tensor data is already written, add the padding
-            zeros(fout, GGML_PAD(new_size, align) - new_size);
+            LLAMA_LOG_INFO("converting to %7s ", ggml_type_name(new_type));
+            fflush(stdout);
 
-            // unmap the tensor to free memory
-            if (ml.use_mmap) { ml.unmap_weight(weight); }
+            const bool    is_f32       = tensor->type == GGML_TYPE_F32;
+            const int64_t nrows_total  = ggml_nrows(tensor);
+            const size_t  row_size_dst = ggml_row_size(new_type, n_per_row);
+
+            const size_t  bytes_per_row = row_size + row_size_dst + (is_f32 ? 0 : n_per_row * sizeof(float));
+            const int64_t nrows_slab    = std::max<int64_t>(1, std::min<int64_t>(nrows_total, max_buf_size / bytes_per_row));
+
+            // the values a thread quantizes at a time: whole rows, at least 32 * 512 values
+            const int64_t min_chunk_size = 32 * 512;
+            const int64_t chunk_size     = n_per_row >= min_chunk_size ? n_per_row : n_per_row * ((min_chunk_size + n_per_row - 1) / n_per_row);
+
+            new_size = 0;
+            for (int64_t ir = 0; ir < nrows_total; ir += nrows_slab) {
+                const int64_t nrows_cur     = std::min(nrows_slab, nrows_total - ir);
+                const int64_t nelements_cur = nrows_cur * n_per_row;
+
+                const void * src = load_range(ir * row_size, nrows_cur * row_size);
+                const float * f32_data = (const float *) src;
+                if (!is_f32) {
+                    if (f32_conv_buf.size() < (size_t) nelements_cur) {
+                        f32_conv_buf.resize(nelements_cur);
+                    }
+                    f32_data = (const float *) f32_conv_buf.data();
+                    llama_tensor_dequantize_impl(tensor->type, src, (float *) f32_conv_buf.data(), nelements_cur, nthread);
+                }
+
+                if (work.size() < nrows_cur * row_size_dst) {
+                    work.resize(nrows_cur * row_size_dst);
+                }
+
+                const int64_t nchunk      = (nelements_cur + chunk_size - 1) / chunk_size;
+                const int     nthread_use = nthread > 1 ? (int) std::max<int64_t>(1, std::min<int64_t>(nthread, nchunk)) : 1;
+
+                const size_t size_cur = llama_tensor_quantize_impl(new_type, f32_data, work.data(), chunk_size, ir, nrows_cur,
+                    tensor->ne[1], n_per_row, imatrix, nthread_use);
+                fout.write((const char *) work.data(), size_cur);
+                new_size += size_cur;
+            }
+            LLAMA_LOG_INFO("size = %.2f MiB -> %.2f MiB\n", tensor_size/MiB, new_size/MiB);
+        }
+
+        total_size_org += tensor_size;
+        total_size_new += new_size;
+
+        if (!params->dry_run) {
+            auto * ctx = ctx_outs[cur_split].get();
+            gguf_set_tensor_type(ctx, tm.name.c_str(), new_type);
+            GGML_ASSERT(gguf_get_tensor_size(ctx, gguf_find_tensor(ctx, tm.name.c_str())) == new_size);
+
+            write_zeros(fout, GGML_PAD(new_size, GGUF_DEFAULT_ALIGNMENT) - new_size);
+
+            if (ml.use_mmap) {
+                ml.unmap_weight(weight);
+            }
         }
     }
 
-    if (!params->dry_run) { close_ofstream(); }
+    if (!params->dry_run) {
+        close_ofstream();
+    }
 
-    LLAMA_LOG_INFO("%s: model size  = %8.2f MiB (%7.4f BPW)\n", __func__, total_size_org/1024.0/1024.0, total_size_org*8.0/ml.n_elements);
-    LLAMA_LOG_INFO("%s: quant size  = %8.2f MiB (%7.4f BPW)\n", __func__, total_size_new/1024.0/1024.0, total_size_new*8.0/ml.n_elements);
+    LLAMA_LOG_INFO("%s: model size  = %8.2f MiB (%7.4f BPW)\n", __func__, total_size_org/MiB, total_size_org*8.0/ml.n_elements);
+    LLAMA_LOG_INFO("%s: quant size  = %8.2f MiB (%7.4f BPW)\n", __func__, total_size_new/MiB, total_size_new*8.0/ml.n_elements);
 
     if (!params->imatrix && params->dry_run && will_require_imatrix) {
         LLAMA_LOG_WARN("%s: WARNING: dry run completed successfully, but actually completing this quantization will require an imatrix!\n", __func__);
@@ -3767,49 +3044,32 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
     }
 }
 
-// interface implementation
 llama_model_quantize_params llama_model_quantize_default_params() {
-    llama_model_quantize_params result = {
-        /*.nthread                     =*/ 0,
-        /*.ftype                       =*/ LLAMA_FTYPE_MOSTLY_Q8_0,
-        /*.output_tensor_type          =*/ GGML_TYPE_COUNT,
-        /*.token_embedding_type        =*/ GGML_TYPE_COUNT,
-        /*.allow_requantize            =*/ false,
-        /*.quantize_output_tensor      =*/ true,
-        /*.only_copy                   =*/ false,
-        /*.pure                        =*/ false,
-        /*.keep_split                  =*/ false,
-        /*.dry_run                     =*/ false,
-        /*.imatrix                     =*/ nullptr,
-        /*.kv_overrides                =*/ nullptr,
-        /*.tt_overrides                =*/ nullptr,
-        /*.prune_layers                =*/ nullptr,
-        /*.max_buf_size                =*/ LLAMA_QUANT_MAX_BUF_SIZE,
-        /*.activations                 =*/ nullptr,
-        /*.statistics                  =*/ nullptr,
-        /*.stats_schema                =*/ nullptr,
-        /*.target_bpw                  =*/ -1.0f,
-        /*.target_size                 =*/ -1,
-        /*.state_file                  =*/ nullptr,
-        /*.target_exclude              =*/ nullptr,
-        /*.abort_callback              =*/ nullptr,
-        /*.abort_callback_data         =*/ nullptr
-    };
-
+    llama_model_quantize_params result = {};
+    result.ftype                  = LLAMA_FTYPE_MOSTLY_Q8_0;
+    result.output_tensor_type     = GGML_TYPE_COUNT;
+    result.token_embedding_type   = GGML_TYPE_COUNT;
+    result.quantize_output_tensor = true;
+    result.max_buf_size           = LLAMA_QUANT_MAX_BUF_SIZE;
+    result.target_bpw             = -1.0f;
+    result.target_size            = -1;
     return result;
 }
 
 uint32_t llama_model_quantize(const char * fname_inp, const char * fname_out, const llama_model_quantize_params * params) {
-    try { llama_model_quantize_impl(fname_inp, fname_out, params); }
-    catch (const std::exception & err) {
+    try {
+        llama_model_quantize_impl(fname_inp, fname_out, params);
+    } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: failed to quantize: %s\n", __func__, err.what());
         return 1;
     }
-
     return 0;
 }
 
-// Helper functions for external tools exposed in llama-ext.h
+//
+// the test hooks of llama-ext.h
+//
+
 quantize_state_impl * llama_quant_init(const llama_model * model, const llama_model_quantize_params * params) {
     return new quantize_state_impl(*model, params);
 }
@@ -3819,26 +3079,25 @@ void llama_quant_free(const quantize_state_impl * qs) {
 }
 
 llama_model * llama_quant_model_from_metadata(const llama_quant_model_desc * desc) {
-    struct llama_model_params mparams = llama_model_default_params();
-    const auto arch = llm_arch_from_string(desc->architecture);
-    auto * model = llama_model_create(arch, mparams);
+    const llm_arch arch = llm_arch_from_string(desc->architecture);
+    llama_model * model = llama_model_create(arch, llama_model_default_params());
     model->arch = arch;
 
-    // infer llm_type: only LLM_TYPE_70B matters for quantization logic
-    if (model->arch == LLM_ARCH_LLAMA && desc->n_layer == 80 && desc->n_head != desc->n_head_kv) { model->type = LLM_TYPE_70B; }
-
-    model->hparams.n_embd = desc->n_embd;
-    model->hparams.n_embd_head_k_full = desc->n_embd_head_k;
-    model->hparams.n_embd_head_v_full = desc->n_embd_head_v;
-    model->hparams.n_layer_all        = desc->n_layer;
-    GGML_ASSERT(desc->n_layer > 0 && desc->n_layer <= LLAMA_MAX_LAYERS);
-    model->hparams.n_expert           = desc->n_expert;
-
-    for (uint32_t i = 0; i < desc->n_layer; i++) {
-        model->hparams.n_head_arr[i] = desc->n_head;
-        model->hparams.n_head_kv_arr[i] = desc->n_head_kv;
-        model->hparams.n_ff_arr[i] = desc->n_ff;
+    // the only size class the type selection looks at
+    if (arch == LLM_ARCH_LLAMA && desc->n_layer == 80 && desc->n_head != desc->n_head_kv) {
+        model->type = LLM_TYPE_70B;
     }
+
+    GGML_ASSERT(desc->n_layer > 0 && desc->n_layer <= LLAMA_MAX_LAYERS);
+    auto & hparams = model->hparams;
+    hparams.n_embd             = desc->n_embd;
+    hparams.n_embd_head_k_full = desc->n_embd_head_k;
+    hparams.n_embd_head_v_full = desc->n_embd_head_v;
+    hparams.n_layer_all        = desc->n_layer;
+    hparams.n_expert           = desc->n_expert;
+    std::fill_n(hparams.n_head_arr.begin(),    desc->n_layer, desc->n_head);
+    std::fill_n(hparams.n_head_kv_arr.begin(), desc->n_layer, desc->n_head_kv);
+    std::fill_n(hparams.n_ff_arr.begin(),      desc->n_layer, desc->n_ff);
 
     return model;
 }
@@ -3847,39 +3106,21 @@ bool llama_quant_tensor_allows_quantization(const quantize_state_impl * qs, cons
     return tensor_allows_quantization(qs->params, qs->model.arch, tensor);
 }
 
-void llama_quant_compute_types(
-    quantize_state_impl * qs,
-    const llama_ftype ftype,
-    ggml_tensor ** tensors,
-    ggml_type * result_types,
-    const size_t n_tensors
-) {
-    // reset per-computation state
-    qs->n_attention_wv = 0;
-    qs->n_ffn_down = 0;
-    qs->n_ffn_gate = 0;
-    qs->n_ffn_up = 0;
-    qs->i_attention_wv = 0;
-    qs->i_ffn_down = 0;
-    qs->i_ffn_gate = 0;
-    qs->i_ffn_up = 0;
-    qs->n_fallback = 0;
-    qs->has_imatrix = false;
+void llama_quant_compute_types(quantize_state_impl * qs, llama_ftype ftype, ggml_tensor ** tensors, ggml_type * result_types, size_t n_tensors) {
+    qs->n_attention_wv = qs->n_ffn_down = qs->n_ffn_gate = qs->n_ffn_up = 0;
+    qs->i_attention_wv = qs->i_ffn_down = qs->i_ffn_gate = qs->i_ffn_up = 0;
+    qs->n_fallback          = 0;
+    qs->has_imatrix         = false;
     qs->has_tied_embeddings = true;
 
-    // build metadata from tensor names
     std::vector<tensor_metadata> metadata(n_tensors);
-    for (size_t i = 0; i < n_tensors; i++) { metadata[i].name = ggml_get_name(tensors[i]); }
-
-    // initialize counters and categories
-    init_quantize_state_counters(*qs, metadata);
-
-    // use a local copy of params with the requested ftype
-    llama_model_quantize_params local_params = *qs->params;
-    local_params.ftype = ftype;
+    for (size_t i = 0; i < n_tensors; i++) {
+        metadata[i].name = ggml_get_name(tensors[i]);
+    }
+    qs->count_roles(metadata);
 
     const ggml_type default_type = llama_ftype_get_default_type(ftype);
-
-    // compute types
-    for (size_t i = 0; i < n_tensors; i++) { result_types[i] = llama_tensor_get_type(*qs, &local_params, tensors[i], default_type, metadata[i]); }
+    for (size_t i = 0; i < n_tensors; i++) {
+        result_types[i] = llama_tensor_get_type(*qs, ftype, tensors[i], default_type, metadata[i]);
+    }
 }

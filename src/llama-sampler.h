@@ -7,15 +7,12 @@
 struct llama_vocab;
 struct llama_grammar;
 
-// sampler chain
-
 struct llama_sampler_chain {
     llama_sampler_chain_params params;
 
-    // has .backend_init() been called?
-    bool is_init = false;
+    bool is_init = false; // set by backend_init
 
-    uint32_t n_nodes = 0;
+    uint32_t n_nodes = 0; // graph nodes the backend part of the chain needs
 
     struct info {
         bool is_backend;
@@ -25,10 +22,7 @@ struct llama_sampler_chain {
 
     std::vector<info> samplers;
 
-    // pre-allocated buffer for llama_sampler_sample to avoid repeated allocations
-    std::vector<llama_token_data> cur;
-
-    // timing
+    std::vector<llama_token_data> cur; // candidates buffer of llama_sampler_sample
 
     mutable int64_t t_sample_us;
 
@@ -36,6 +30,8 @@ struct llama_sampler_chain {
 };
 
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler);
+
+// to call before the outputs of a decode are sampled on the backend
 void llama_sampler_backend_begin(llama_sampler * sampler);
 
 struct llama_sampler * llama_sampler_init_dry_testing(
