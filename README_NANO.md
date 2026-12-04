@@ -4,16 +4,16 @@
 
 # llama.cpp-nano
 
-[![nanolized by nanolize](https://img.shields.io/badge/nanolized_by-nanolize-76B900?style=flat&labelColor=050607)](https://nanolize.github.io/nanolize-project-page/)
+[![nanolized by nanolize](https://img.shields.io/badge/nanolized_by-nanolize-76B900?style=flat&labelColor=050607)](https://nvlabs.github.io/nanolize/)
 [![Upstream](https://img.shields.io/badge/upstream-ggml--org%2Fllama.cpp%40115deee8-050607?style=flat&labelColor=16181B)](https://github.com/ggml-org/llama.cpp/tree/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d)
 [![Source Tokens](https://img.shields.io/badge/source_tokens-%E2%88%9294.8%25-76B900?style=flat&labelColor=050607)](#2-size--scope-breakdown)
 [![Behavior Checks](https://img.shields.io/badge/behavior_checks-104%2F104_pass-76B900?style=flat&labelColor=050607)](#3-verification--benchmarks)
 [![License](https://img.shields.io/badge/license-MIT-4C7614?style=flat&labelColor=050607)](LICENSE)
-[![Verification Demo](https://img.shields.io/badge/demo-verification_report-76B900?style=flat&labelColor=050607)](https://nanolize.github.io/nanolize-project-page/results/llama-cpp/)
+[![Verification Demo](https://img.shields.io/badge/demo-verification_report-76B900?style=flat&labelColor=050607)](https://nvlabs.github.io/nanolize/results/llama-cpp/)
 
-A [*nanolize*](https://nanolize.github.io/nanolize-project-page/) rewrite of [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp/tree/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d) at commit `115deee8` — keeping the core library for **x86 CPU and CUDA** and rewriting `src/` from scratch: **94.8% fewer source tokens** excluding files kept verbatim (**−28.7%** within the rewritten `src/` library files alone), passing all **104 / 104 frozen behavior checks** and all **9 / 9 performance criteria**.
+A [*nanolize*](https://nvlabs.github.io/nanolize/) rewrite of [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp/tree/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d) at commit `115deee8` — keeping the core library for **x86 CPU and CUDA** and rewriting `src/` from scratch: **94.8% fewer source tokens** excluding files kept verbatim (**−28.7%** within the rewritten `src/` library files alone), passing all **104 / 104 frozen behavior checks** and all **9 / 9 performance criteria**.
 
-> The original upstream README is preserved in [`README.md`](README.md). To inspect the exact rewrite diff against the upstream snapshot, run `git diff HEAD~1 HEAD`.
+> The original upstream README is preserved in [`README.md`](README.md). To inspect the exact rewrite diff against the upstream snapshot, run `git diff 6f2ec5a8 4e53c4c3` (the upstream snapshot and the rewrite, the first two commits of this repository).
 
 ---
 
@@ -33,7 +33,7 @@ A [*nanolize*](https://nanolize.github.io/nanolize-project-page/) rewrite of [`g
 | **Behavior Checks** | **104 / 104 passed** (`80` designed test & scenario files included under `tests/nanolize_contracts/`) |
 | **Performance Criteria** | **9 / 9 passed** (`0.96×`–`1.82×` on CPU benchmarks vs upstream) |
 | **Harness & Agent** | *nanolize* (`llama-claude7`, delivery `9128566d`) · Claude Fable 5.2 (`scope=selected`, `performance=on`) · `$437.60` · `4h 4min` |
-| **Interactive Demo** | [nanolize.github.io/nanolize-project-page/results/llama-cpp/](https://nanolize.github.io/nanolize-project-page/results/llama-cpp/) |
+| **Interactive Demo** | [nvlabs.github.io/nanolize/results/llama-cpp/](https://nvlabs.github.io/nanolize/results/llama-cpp/) |
 
 ---
 
@@ -169,15 +169,15 @@ ls tests/nanolize_contracts/
 - **Rewritten `src/` core**: `64` core library files rewritten into `63` files (`−28.7%` tokens, `−29.7%` lines) while maintaining the public `llama.h` C ABI and behavior.
 - **Scoped to x86 CPU & CUDA library core**: `3,231` files removed relative to upstream (other hardware backends, CLI tools, HTTP server, web UI, conversion scripts, Docker/CI/docs/dev configs).
 - **Preserved documentation**: Upstream [`README.md`](README.md) is kept at the repository root with a top notice linking here (and links to removed docs/tools redirected to commit `115deee8`), and [`LICENSE`](LICENSE) is preserved verbatim.
-- **Inspecting exact changes**: Commit 1 (`HEAD~1`) is the unmodified upstream snapshot at `115deee8`; Commit 2 (`HEAD`) applies the nanolized rewrite and documentation.
+- **Inspecting exact changes**: Commit 1 (`6f2ec5a8`) is the unmodified upstream snapshot at `115deee8`; Commit 2 (`4e53c4c3`) applies the nanolized rewrite and documentation. Later commits change this document only.
 
 ---
 
 ## 7. About *nanolize*, License & Citation
 
-[*nanolize*](https://nanolize.github.io/nanolize-project-page/) rewrites a repository from scratch into a nano one — cutting code tokens while preserving selected behaviors under frozen verification.
+[*nanolize*](https://nvlabs.github.io/nanolize/) rewrites a repository from scratch into a nano one — cutting code tokens while preserving selected behaviors under frozen verification.
 
-- **Project Page**: [nanolize.github.io/nanolize-project-page/](https://nanolize.github.io/nanolize-project-page/)
+- **Project Page**: [nvlabs.github.io/nanolize/](https://nvlabs.github.io/nanolize/)
 - **Documentation**: [ggeeyyi.github.io/nanolize-docs/](https://ggeeyyi.github.io/nanolize-docs/)
 - **Organization**: [github.com/nanolize](https://github.com/nanolize)
 

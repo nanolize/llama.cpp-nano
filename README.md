@@ -1,8 +1,8 @@
 > [!IMPORTANT]
-> **This repository is a [*nanolized*](https://nanolize.github.io/nanolize-project-page/) rewrite of [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp/tree/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d)** (`115deee8`).
+> **This repository is a [*nanolized*](https://nvlabs.github.io/nanolize/) rewrite of [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp/tree/115deee8ecfbbacb1ab8a6137b62aac1f2f0724d)** (`115deee8`).
 > **−94.8% source tokens** excl. verbatim files (`8,820,651 → 462,473`; `−28.7%` across rewritten `src/` `648,656 → 462,473`) · **x86 CPU & CUDA core kept** · **104 / 104 frozen behavior checks pass** · **9 / 9 performance criteria pass** (`0.96×`–`1.82×` CPU speed)
 >
-> 👉 **Read [`README_NANO.md`](README_NANO.md)** for full nanolization metrics, verification evidence, benchmarks, differences from upstream, and known gaps, or view the **[interactive verification demo](https://nanolize.github.io/nanolize-project-page/results/llama-cpp/)**.
+> 👉 **Read [`README_NANO.md`](README_NANO.md)** for full nanolization metrics, verification evidence, benchmarks, differences from upstream, and known gaps, or view the **[interactive verification demo](https://nvlabs.github.io/nanolize/results/llama-cpp/)**.
 > The original upstream README is preserved below.
 
 ---
