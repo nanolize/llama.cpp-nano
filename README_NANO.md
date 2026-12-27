@@ -32,7 +32,7 @@ A [*nanolize*](https://nvlabs.github.io/nanolize/) rewrite of [`ggml-org/llama.c
 | **Left Out of Edition (source)** | `1,609` files · `660,964` lines · `7,973,471` tokens |
 | **Behavior Checks** | **104 / 104 passed** (`80` designed test & scenario files included under `tests/nanolize_contracts/`) |
 | **Performance Criteria** | **9 / 9 passed** (`0.96×`–`1.82×` on CPU benchmarks vs upstream) |
-| **Harness & Agent** | *nanolize* (`llama-claude7`, delivery `9128566d`) · Claude Fable 5.2 (`scope=selected`, `performance=on`) · `$437.60` · `4h 4min` |
+| **Rewrite cost and wall time** | `$437.60` · `4h 4min` |
 | **Interactive Demo** | [nvlabs.github.io/nanolize/results/llama-cpp/](https://nvlabs.github.io/nanolize/results/llama-cpp/) |
 
 ---
